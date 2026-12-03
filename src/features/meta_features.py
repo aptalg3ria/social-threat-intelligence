@@ -17,7 +17,11 @@ from src.data.meta_dataset import (
     EXTRACTED_META_DATASET_COLUMNS,
     validate_raw_meta_dataset,
 )
-from src.models.logistic_regression import extract_meta_features_from_outputs
+from src.models.logistic_regression import (
+    EVIDENCE_FEATURE_COLUMNS,
+    extract_evidence_features,
+    extract_meta_features_from_outputs,
+)
 
 
 def build_meta_features_dataframe(
@@ -106,3 +110,14 @@ def extract_and_save_meta_features(
     os.makedirs(os.path.dirname(output_csv_path) or ".", exist_ok=True)
     meta_df.to_csv(output_csv_path, index=False)
     return meta_df
+
+
+def infer_evidence_mode(news_available: int, account_available: int) -> str:
+    """Return canonical uppercase evidence_mode string from availability masks."""
+    if news_available == 1 and account_available == 1:
+        return "COMBINED"
+    if news_available == 1 and account_available == 0:
+        return "NEWS_ONLY"
+    if news_available == 0 and account_available == 1:
+        return "ACCOUNT_ONLY"
+    return "NONE"

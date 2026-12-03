@@ -1,13 +1,17 @@
 """
 src/data/meta_dataset.py
 ------------------------
-Schema, validation utilities, and human-annotation template generator for
-the Part 3 Logistic Regression Meta-Dataset.
+Schema, provenance validation utilities, and anti-fabrication guards for
+Agent 3 Meta-Datasets.
 
-IMPORTANT:
-- No paired Meta-Dataset exists in the repository by default.
-- Synthetic bootstrap samples must remain strictly segregated from genuine
-  human-annotated moderation labels via the 'label_source' column.
+Enforces strict separation between:
+  - 'human_annotated'   : Genuine human moderator decisions
+  - 'policy_derived'    : Rule-generated labels over REAL base-agent model outputs
+  - 'synthetic_bootstrap': Legacy simulated proof-of-concept records
+
+Also provides `validate_real_evidence_meta_dataset()` which strictly rejects:
+  1. Synthetic/simulated model predictions (`is_synthetic=True` or synthetic origins).
+  2. Fabricated combined news-account pairs lacking genuine single-case linkage.
 """
 
 from __future__ import annotations
@@ -18,11 +22,17 @@ from typing import Iterable
 import numpy as np
 import pandas as pd
 
-from src.models.logistic_regression import META_CLASSES, META_FEATURE_COLUMNS
+from src.models.logistic_regression import (
+    EVIDENCE_FEATURE_COLUMNS,
+    META_CLASSES,
+    META_FEATURE_COLUMNS,
+    validate_and_prepare_evidence_array,
+)
 
 
 VALID_LABEL_SOURCES: tuple[str, ...] = (
     "human_annotated",
+    "policy_derived",
     "synthetic_bootstrap",
 )
 
@@ -33,11 +43,16 @@ SYNTHETIC_METADATA_COLUMNS: tuple[str, ...] = (
 
 VALID_DATA_ORIGINS: tuple[str, ...] = (
     "human",
+    "real_model_output",
     "synthetic",
 )
 
-# Minimum columns required in a raw paired input file before frozen-agent
-# feature extraction (account fields align with src/data/preprocessing.py).
+VALID_EVIDENCE_MODES: tuple[str, ...] = (
+    "NEWS_ONLY",
+    "ACCOUNT_ONLY",
+    "COMBINED",
+)
+
 RAW_REQUIRED_COLUMNS: tuple[str, ...] = (
     "case_id",
     "text",
@@ -121,7 +136,7 @@ def _validate_labels_and_provenance(
     require_human_annotated: bool,
     context: str,
 ) -> pd.Series:
-    """Validate moderation labels, label_source, and optional synthetic metadata."""
+    """Validate moderation labels, label_source, and synthetic metadata consistency."""
     _check_missing_columns(df, ("moderation_label", "label_source"), context)
 
     labels = df["moderation_label"].astype(str).str.strip().str.upper()
@@ -177,10 +192,11 @@ def _validate_labels_and_provenance(
 
     if require_human_annotated:
         if (sources != "human_annotated").any():
+            bad_non_human = sorted(sources[sources != "human_annotated"].unique().tolist())
             raise ValueError(
-                "Training rejected: dataset contains non-human-annotated rows "
-                "('synthetic_bootstrap'). Keep synthetic bootstrap data separate "
-                "from genuine human-reviewed labels."
+                f"Training rejected: dataset contains non-human-annotated rows "
+                f"({bad_non_human}). Keep synthetic_bootstrap / policy_derived data "
+                "separate from genuine human-reviewed labels."
             )
         if is_synth_series is not None and is_synth_series.any():
             raise ValueError(
@@ -201,20 +217,7 @@ def validate_raw_meta_dataset(
     require_labels: bool = True,
     require_human_annotated: bool = True,
 ) -> pd.DataFrame:
-    """
-    Validate a raw paired (text + account metadata) Meta-Dataset DataFrame.
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Paired input rows.
-    require_labels : bool
-        When True, verifies 'moderation_label' and 'label_source' are present
-        and contain valid values without blanks.
-    require_human_annotated : bool
-        When True (default for genuine training), rejects any row whose
-        'label_source' is not 'human_annotated' or has synthetic metadata flags.
-    """
+    """Validate a raw paired (text + account metadata) Meta-Dataset DataFrame."""
     if not isinstance(df, pd.DataFrame):
         raise TypeError(f"Expected pandas DataFrame, got {type(df).__name__}.")
     if df.empty:
@@ -246,9 +249,7 @@ def validate_meta_features_dataset(
     require_human_annotated: bool = True,
     require_all_classes: bool = False,
 ) -> pd.DataFrame:
-    """
-    Validate an extracted Meta-Feature dataset prior to training or evaluation.
-    """
+    """Validate a legacy 6-feature coupled Meta-Dataset."""
     if not isinstance(df, pd.DataFrame):
         raise TypeError(f"Expected pandas DataFrame, got {type(df).__name__}.")
     if df.empty:
@@ -280,11 +281,131 @@ def validate_meta_features_dataset(
     return df
 
 
+def validate_real_evidence_meta_dataset(
+    df: pd.DataFrame,
+    require_labels: bool = True,
+    require_human_annotated: bool = True,
+    reject_synthetic_predictions: bool = True,
+) -> pd.DataFrame:
+    """
+    Validate a Separate-Evidence Meta-Dataset built from REAL base-agent predictions.
+
+    Enforces:
+      1. Exact 6 `EVIDENCE_FEATURE_COLUMNS` with valid 0/1 masks and None/NaN iff mask==0.
+      2. When `reject_synthetic_predictions=True` (default): rejects any row marked
+         `is_synthetic=True`, `data_origin='synthetic'`, `label_source='synthetic_bootstrap'`,
+         or `feature_origin` containing 'synthetic' or 'simulated'.
+      3. Anti-fabrication guard on COMBINED rows (`news=1` & `account=1`): rejects any
+         COMBINED row unless `relationship_provenance == 'genuine_linked_observation'`
+         and `source_dataset` does not mix unlinked datasets (e.g. pairing `Fake.csv`
+         with `twitter_human_bots_dataset`).
+    """
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError(f"Expected pandas DataFrame, got {type(df).__name__}.")
+    if df.empty:
+        raise ValueError("Evidence Meta-Dataset cannot be empty.")
+
+    _check_missing_columns(df, ("case_id",) + EVIDENCE_FEATURE_COLUMNS, "Evidence Meta-Dataset")
+
+    if df["case_id"].isna().any() or (df["case_id"].astype(str).str.strip() == "").any():
+        raise ValueError("Evidence Meta-Dataset contains empty or missing 'case_id' values.")
+    if df["case_id"].duplicated().any():
+        dupes = df.loc[df["case_id"].duplicated(), "case_id"].tolist()[:5]
+        raise ValueError(f"Duplicate 'case_id' entries detected: {dupes}")
+
+    validate_and_prepare_evidence_array(df[list(EVIDENCE_FEATURE_COLUMNS)])
+
+    mn = df["news_evidence_available"].astype(int)
+    ma = df["account_evidence_available"].astype(int)
+    if ((mn == 0) & (ma == 0)).any():
+        raise ValueError(
+            "Evidence Meta-Dataset contains rows with both news_evidence_available=0 "
+            "and account_evidence_available=0."
+        )
+
+    if "evidence_mode" in df.columns:
+        modes = df["evidence_mode"].astype(str).str.strip().str.upper()
+        invalid_m = ~modes.isin(VALID_EVIDENCE_MODES)
+        if invalid_m.any():
+            raise ValueError(
+                f"Invalid 'evidence_mode' values: {df.loc[invalid_m, 'evidence_mode'].unique().tolist()[:5]}. "
+                f"Expected {VALID_EVIDENCE_MODES}."
+            )
+        expected_modes = np.where(
+            (mn == 1) & (ma == 1),
+            "COMBINED",
+            np.where(mn == 1, "NEWS_ONLY", "ACCOUNT_ONLY"),
+        )
+        if (modes.to_numpy() != expected_modes).any():
+            raise ValueError(
+                "Column 'evidence_mode' disagrees with (news_evidence_available, account_evidence_available)."
+            )
+
+    if reject_synthetic_predictions:
+        if "is_synthetic" in df.columns and _coerce_bool_series(df["is_synthetic"], "is_synthetic").any():
+            raise ValueError(
+                "Synthetic predictions rejected: real-prediction dataset cannot contain 'is_synthetic=True' rows."
+            )
+        if "data_origin" in df.columns:
+            origins = df["data_origin"].astype(str).str.strip().str.lower()
+            if (origins == "synthetic").any():
+                raise ValueError(
+                    "Synthetic predictions rejected: real-prediction dataset cannot contain data_origin='synthetic'."
+                )
+        if "label_source" in df.columns:
+            lsrc = df["label_source"].astype(str).str.strip().str.lower()
+            if (lsrc == "synthetic_bootstrap").any():
+                raise ValueError(
+                    "Synthetic records rejected: 'synthetic_bootstrap' rows are not permitted in real-prediction training."
+                )
+        if "feature_origin" in df.columns:
+            forig = df["feature_origin"].astype(str).str.strip().str.lower()
+            bad_f = forig.str.contains("synthetic|simulated|random", regex=True)
+            if bad_f.any():
+                raise ValueError(
+                    f"Simulated/synthetic feature_origin rejected: {df.loc[bad_f, 'feature_origin'].unique().tolist()[:5]}."
+                )
+
+    # Anti-fabrication guard for COMBINED rows
+    combined_mask = (mn == 1) & (ma == 1)
+    if combined_mask.any():
+        if "relationship_provenance" not in df.columns:
+            raise ValueError(
+                "Fabricated COMBINED rows rejected: COMBINED records require explicit "
+                "'relationship_provenance=\"genuine_linked_observation\"'."
+            )
+        rel_prov = df.loc[combined_mask, "relationship_provenance"].astype(str).str.strip().str.lower()
+        if (rel_prov != "genuine_linked_observation").any():
+            raise ValueError(
+                "Fabricated COMBINED rows rejected: all COMBINED records must have "
+                "relationship_provenance='genuine_linked_observation' (never artificially paired)."
+            )
+        if "source_dataset" in df.columns:
+            s_ds = df.loc[combined_mask, "source_dataset"].astype(str).str.lower()
+            cross_paired = s_ds.str.contains("fake.csv|true.csv") & s_ds.str.contains("twitter_human_bots")
+            if cross_paired.any():
+                raise ValueError(
+                    "Fabricated COMBINED rows rejected: cross-dataset pairing of unrelated "
+                    "news articles and bot dataset accounts is forbidden."
+                )
+
+    if require_labels:
+        labels = _validate_labels_and_provenance(
+            df,
+            require_human_annotated=require_human_annotated,
+            context="Labeled Real-Evidence Meta-Dataset",
+        )
+        if labels.nunique() < 2:
+            raise ValueError(
+                f"Labeled Evidence Meta-Dataset requires at least 2 distinct moderation classes; "
+                f"found {sorted(labels.unique().tolist())}."
+            )
+
+    return df
+
+
 def create_annotation_template(output_path: str | None = None) -> pd.DataFrame:
-    """
-    Create an empty human-annotation template DataFrame with all documented
-    schema columns (and optionally write it to CSV).
-    """
+    """Create an empty human-annotation template DataFrame."""
     template_df = pd.DataFrame(columns=list(ANNOTATION_TEMPLATE_COLUMNS))
     if output_path:
         os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)

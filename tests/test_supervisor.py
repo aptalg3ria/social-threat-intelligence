@@ -19,8 +19,10 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 import pytest
 
 from src.moderation import (
+    DEFAULT_REAL_EVIDENCE_META_MODEL_PATH,
     HIGH_CONFIDENCE,
     MEDIUM_CONFIDENCE,
+    MetaSupervisorAgent,
     ReviewQueue,
     SupervisorAgent,
     SupervisorPolicy,
@@ -445,3 +447,242 @@ class TestSupervisorLiveIntegration:
         case = queue.submit(res)
         assert case is not None
         assert case.ai_decision == "RESTRICT"
+
+
+# ===========================================================================
+# 6. Separate-Evidence Mode Tests (NEWS_ONLY, ACCOUNT_ONLY, COMBINED, NONE)
+# ===========================================================================
+
+class TestSeparateEvidenceModes:
+
+    @pytest.mark.parametrize("fn_pred,fn_conf,expected", [
+        ("real", 0.95, "APPROVE"),
+        ("real", 0.72, "REVIEW"),
+        ("fake", 0.96, "REVIEW"),
+        ("fake", 0.62, "REVIEW"),
+    ])
+    def test_rule_and_meta_news_only_modes(self, fn_pred, fn_conf, expected):
+        fn_out = make_fake_news_output(fn_pred, fn_conf)
+
+        rule_res = SupervisorAgent().evaluate_evidence(fn_out, None)
+        assert rule_res["evidence_mode"] == "NEWS_ONLY"
+        assert rule_res["decision"] == expected
+        assert rule_res["decision"] != "RESTRICT"
+        assert rule_res["evidence"]["news_evidence_available"] == 1
+        assert rule_res["evidence"]["account_evidence_available"] == 0
+        assert rule_res["evidence"]["bot_probability"] is None
+        assert rule_res["input_predictions"]["bot_detection"] is None
+
+        meta_sup = MetaSupervisorAgent(model_path=DEFAULT_REAL_EVIDENCE_META_MODEL_PATH)
+        meta_res = meta_sup.evaluate(fn_out, None)
+        assert meta_res["evidence_mode"] == "NEWS_ONLY"
+        assert meta_res["decision"] == expected
+        assert meta_res["decision"] != "RESTRICT"
+
+    @pytest.mark.parametrize("bot_pred,bot_conf,exp_assess", [
+        ("human", 0.97, "LIKELY_HUMAN"),
+        ("bot", 0.96, "SUSPICIOUS_BOT"),
+        ("human", 0.70, "UNCERTAIN_ACCOUNT"),
+        ("bot", 0.65, "UNCERTAIN_ACCOUNT"),
+    ])
+    def test_rule_and_meta_account_only_never_auto_approve_or_restrict(
+        self, bot_pred, bot_conf, exp_assess
+    ):
+        bot_out = make_bot_output(bot_pred, bot_conf)
+
+        rule_res = SupervisorAgent().evaluate_evidence(None, bot_out)
+        assert rule_res["evidence_mode"] == "ACCOUNT_ONLY"
+        assert rule_res["decision"] == "REVIEW"
+        assert rule_res["human_review_required"] is True
+        assert rule_res["account_assessment"] == exp_assess
+        assert rule_res["evidence"]["news_evidence_available"] == 0
+        assert rule_res["evidence"]["account_evidence_available"] == 1
+        assert rule_res["evidence"]["fake_probability"] is None
+        assert rule_res["input_predictions"]["fake_news"] is None
+
+        meta_sup = MetaSupervisorAgent(model_path=DEFAULT_REAL_EVIDENCE_META_MODEL_PATH)
+        meta_res = meta_sup.evaluate(None, bot_out)
+        assert meta_res["evidence_mode"] == "ACCOUNT_ONLY"
+        assert meta_res["decision"] == "REVIEW"
+        assert meta_res["human_review_required"] is True
+        assert meta_res["account_assessment"] == exp_assess
+
+    def test_combined_and_none_modes_on_real_evidence_meta_supervisor(self):
+        meta_sup = MetaSupervisorAgent(model_path=DEFAULT_REAL_EVIDENCE_META_MODEL_PATH)
+
+        # Insufficient evidence -> REVIEW
+        none_res = meta_sup.evaluate(None, None)
+        assert none_res["evidence_mode"] == "NONE"
+        assert none_res["decision"] == "REVIEW"
+        assert none_res["human_review_required"] is True
+
+        # Combined REAL+HUMAN high conf -> APPROVE
+        res_hr = meta_sup.evaluate(
+            make_fake_news_output("real", 0.99),
+            make_bot_output("human", 0.99),
+        )
+        assert res_hr["evidence_mode"] == "COMBINED"
+        assert res_hr["decision"] == "APPROVE"
+        assert res_hr["meta_classifier"]["decision_basis"] == "explicit_policy_on_calibrated_outputs"
+
+        # Combined REAL+BOT -> REVIEW; FAKE+HUMAN -> REVIEW
+        assert meta_sup.evaluate(
+            make_fake_news_output("real", 0.99), make_bot_output("bot", 0.99)
+        )["decision"] == "REVIEW"
+        assert meta_sup.evaluate(
+            make_fake_news_output("fake", 0.99), make_bot_output("human", 0.99)
+        )["decision"] == "REVIEW"
+
+        # Combined FAKE+BOT high conf -> RESTRICT (pending human review)
+        res_bf = meta_sup.evaluate(
+            make_fake_news_output("fake", 0.99),
+            make_bot_output("bot", 0.99),
+        )
+        assert res_bf["decision"] == "RESTRICT"
+        assert res_bf["human_review_required"] is True
+
+
+# ===========================================================================
+# 7. Combined-Mode Calibration, Consistency & Guardrail 3/4 Tests
+# ===========================================================================
+
+class TestCombinedCalibrationAndGuardrails:
+
+    def test_raw_vs_calibrated_polarity_disagreement_routes_to_review(self):
+        """
+        Raw p_bot=0.55 predicts 'bot', while AccountCalibrationLogReg calibrates it
+        below 0.50 ('human'). Combined mode must route this disagreement to REVIEW
+        with guardrail_applied=True rather than auto-APPROVE or auto-RESTRICT.
+        """
+        meta_sup = MetaSupervisorAgent(model_path=DEFAULT_REAL_EVIDENCE_META_MODEL_PATH)
+        fn_fake = make_fake_news_output("fake", 0.96)
+        bd_borderline_bot = make_bot_output("bot", 0.55)
+        res = meta_sup.evaluate(fn_fake, bd_borderline_bot)
+
+        cal_acc = res["meta_classifier"]["calibration"]["account"]
+        assert cal_acc["calibrated_is_threat"] is False  # calibrated 'human' vs raw 'bot'
+        assert res["decision"] == "REVIEW"
+        assert res["human_review_required"] is True
+        assert res["meta_classifier"]["guardrail_applied"] is True
+        assert res["meta_classifier"]["confidence"] > 0.50
+        assert any("polarity" in r.lower() for r in res["reasons"])
+
+    @pytest.mark.parametrize("p_fake", [0.49, 0.51, 0.84, 0.86])
+    def test_fake_probability_boundaries_around_050_and_085(self, p_fake):
+        meta_sup = MetaSupervisorAgent(model_path=DEFAULT_REAL_EVIDENCE_META_MODEL_PATH)
+        fn = {
+            "agent": "fake_news",
+            "prediction": "fake" if p_fake >= 0.5 else "real",
+            "confidence": max(p_fake, 1.0 - p_fake),
+            "scores": {"fake": p_fake, "real": 1.0 - p_fake},
+            "raw_class": 0 if p_fake >= 0.5 else 1,
+        }
+        # Paired with confident bot and confident human -> uncertain/conflicting near 0.50 or 0.85
+        for bd in (make_bot_output("bot", 0.99), make_bot_output("human", 0.99)):
+            res = meta_sup.evaluate(fn, bd)
+            cal_f = res["meta_classifier"]["calibration"]["news"]["calibrated_confidence"]
+            if cal_f < 0.85:
+                assert res["decision"] == "REVIEW"
+                assert res["meta_classifier"]["confidence"] >= 0.50
+                assert abs(sum(res["meta_classifier"]["probabilities"].values()) - 1.0) <= 1e-3
+
+    @pytest.mark.parametrize("p_bot", [0.49, 0.51, 0.84, 0.86])
+    def test_bot_probability_boundaries_around_050_and_085(self, p_bot):
+        """
+        Notice p_bot=0.86 raw calibrates below 0.85 under AccountCalibrationLogReg:
+        Combined policy AND Guardrail 3 must consistently treat calibrated confidence
+        < 0.85 as MEDIUM -> REVIEW, with honest REVIEW confidence >= 0.50.
+        """
+        meta_sup = MetaSupervisorAgent(model_path=DEFAULT_REAL_EVIDENCE_META_MODEL_PATH)
+        bd = {
+            "agent": "bot_detection",
+            "prediction": "bot" if p_bot >= 0.5 else "human",
+            "confidence": max(p_bot, 1.0 - p_bot),
+            "scores": {"bot": p_bot, "human": 1.0 - p_bot},
+            "raw_class": 1 if p_bot >= 0.5 else 0,
+        }
+        res_fake = meta_sup.evaluate(make_fake_news_output("fake", 0.98), bd)
+        assert res_fake["decision"] == "REVIEW"
+        assert res_fake["meta_classifier"]["probability_basis"] == "calibrated"
+        assert res_fake["meta_classifier"]["confidence"] >= 0.50
+        assert res_fake["meta_classifier"]["probabilities"]["REVIEW"] == res_fake["meta_classifier"]["confidence"]
+
+    def test_high_conf_fake_bot_conflicting_and_uncertain_consistent(self):
+        meta_sup = MetaSupervisorAgent(model_path=DEFAULT_REAL_EVIDENCE_META_MODEL_PATH)
+
+        # High fake + high bot -> RESTRICT (pending HRQ)
+        res_restrict = meta_sup.evaluate(
+            make_fake_news_output("fake", 0.98),
+            make_bot_output("bot", 0.98),
+        )
+        assert res_restrict["decision"] == "RESTRICT"
+        assert res_restrict["human_review_required"] is True
+        assert res_restrict["meta_classifier"]["confidence"] >= 0.60
+
+        # Conflicting signals -> REVIEW
+        for fn, bd in [
+            (make_fake_news_output("fake", 0.98), make_bot_output("human", 0.98)),
+            (make_fake_news_output("real", 0.98), make_bot_output("bot", 0.98)),
+        ]:
+            res = meta_sup.evaluate(fn, bd)
+            assert res["decision"] == "REVIEW"
+            assert res["meta_classifier"]["confidence"] >= 0.50
+
+        # Uncertain both -> REVIEW
+        res_unc = meta_sup.evaluate(
+            make_fake_news_output("real", 0.65),
+            make_bot_output("human", 0.65),
+        )
+        assert res_unc["decision"] == "REVIEW"
+        assert res_unc["meta_classifier"]["confidence"] >= 0.50
+
+    def test_guardrail_3_and_guardrail_4_active_in_combined_mode(self):
+        """
+        Verify Guardrail 4 is NOT bypassed in COMBINED mode: when calibrated joint
+        confidence is below meta_confidence_threshold, Guardrail 4 must override
+        APPROVE / RESTRICT back to REVIEW. Also verify Guardrail 3 checks the same
+        calibrated basis when review_on_uncertainty=True.
+        """
+        # With high meta_confidence_threshold=0.90, high-conf calibrated outputs
+        # near ~0.87 (joint ~0.78 < 0.90) pass policy threshold 0.85 but trigger Guardrail 4.
+        strict_sup = MetaSupervisorAgent(
+            model_path=DEFAULT_REAL_EVIDENCE_META_MODEL_PATH,
+            meta_confidence_threshold=0.90,
+        )
+        res_g4 = strict_sup.evaluate(
+            make_fake_news_output("fake", 0.88),
+            make_bot_output("bot", 0.96),
+        )
+        assert res_g4["meta_classifier"]["raw_prediction"] == "RESTRICT"
+        assert res_g4["decision"] == "REVIEW"
+        assert res_g4["meta_classifier"]["guardrail_applied"] is True
+        assert any("meta-decision confidence" in r.lower() for r in res_g4["reasons"])
+
+        res_g4_app = strict_sup.evaluate(
+            make_fake_news_output("real", 0.90),
+            make_bot_output("human", 0.92),
+        )
+        assert res_g4_app["meta_classifier"]["raw_prediction"] == "APPROVE"
+        assert res_g4_app["decision"] == "REVIEW"
+        assert res_g4_app["meta_classifier"]["guardrail_applied"] is True
+
+        # Guardrail 3 consistency: raw p_fake=0.86 -> calibrated 0.8520 (HIGH >= 0.85),
+        # while raw p_fake=0.84 -> calibrated 0.8304 (MEDIUM < 0.85).
+        default_sup = MetaSupervisorAgent(model_path=DEFAULT_REAL_EVIDENCE_META_MODEL_PATH)
+        res_cal_high = default_sup.evaluate(
+            make_fake_news_output("fake", 0.86),
+            make_bot_output("bot", 0.98),
+        )
+        assert res_cal_high["meta_classifier"]["calibration"]["news"]["calibrated_confidence"] >= 0.85
+        assert res_cal_high["meta_classifier"]["calibration"]["account"]["calibrated_confidence"] >= 0.85
+        assert res_cal_high["decision"] == "RESTRICT"
+        assert res_cal_high["meta_classifier"]["guardrail_applied"] is False
+
+        res_cal_med = default_sup.evaluate(
+            make_fake_news_output("fake", 0.84),
+            make_bot_output("bot", 0.98),
+        )
+        assert res_cal_med["meta_classifier"]["calibration"]["news"]["calibrated_confidence"] < 0.85
+        assert res_cal_med["decision"] == "REVIEW"
+        assert res_cal_med["meta_classifier"]["confidence"] >= 0.50
+

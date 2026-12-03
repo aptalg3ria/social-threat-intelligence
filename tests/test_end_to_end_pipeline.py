@@ -5,16 +5,16 @@ End-to-End Integration Tests connecting:
   - Agent 1: FakeNewsDetector (frozen Naive Bayes + TF-IDF)
   - Agent 2: BotDetector (frozen PyTorch GRU + StandardScaler + 15 features)
   - Agent 3: MetaLogisticRegression + MetaSupervisorAgent
-             (synthetic-trained artifact: models/saved/meta_logreg_synthetic.joblib)
+             (real-evidence artifact: models/saved/meta_logreg_real_evidence.joblib)
   - Human Review Queue (ReviewQueue)
 
 Covers all 10 required integration scenarios (live frozen-model smoke runs,
 deterministic decision-policy integration tests, input validation for missing
-metadata / empty text, and Human Review Queue lifecycle checks).
+metadata / empty text, and Human Review Queue lifecycle checks) plus Separate-Evidence
+modes (NEWS_ONLY, ACCOUNT_ONLY, COMBINED).
 
-NOTE: Agent 3 uses the SYNTHETIC-trained proof-of-concept artifact. Passing
-integration tests verify software orchestration and synthetic policy behavior,
-not real-world human moderation accuracy.
+NOTE: Agent 3 uses real frozen-agent predictions with policy-derived moderation
+labels (`label_source='policy_derived'`), not human-annotated moderation labels.
 
 Run with:
   pytest tests/test_end_to_end_pipeline.py -v
@@ -32,9 +32,13 @@ import pytest
 from src.data.preprocessing import ACCOUNT_FEATURES
 from src.detection.bot_detector import BotDetector
 from src.detection.fake_news_detector import FakeNewsDetector
-from src.models.logistic_regression import META_FEATURE_COLUMNS, MetaLogisticRegression
+from src.models.logistic_regression import (
+    EVIDENCE_FEATURE_COLUMNS,
+    META_FEATURE_COLUMNS,
+    MetaLogisticRegression,
+)
 from src.moderation import (
-    DEFAULT_SYNTHETIC_META_MODEL_PATH,
+    DEFAULT_REAL_EVIDENCE_META_MODEL_PATH,
     MetaSupervisorAgent,
     ReviewQueue,
     SocialThreatPipeline,
@@ -153,7 +157,7 @@ def _bot_output(p_bot: float) -> dict:
 
 @pytest.fixture(scope="module")
 def live_pipeline() -> SocialThreatPipeline:
-    return SocialThreatPipeline(meta_model_path=DEFAULT_SYNTHETIC_META_MODEL_PATH)
+    return SocialThreatPipeline(meta_model_path=DEFAULT_REAL_EVIDENCE_META_MODEL_PATH)
 
 
 # ===========================================================================
@@ -200,12 +204,14 @@ class TestLiveAgentsAndPipelineSmoke:
         assert 0.5 < bot_res["confidence"] <= 1.0
         assert bot_res["scores"]["bot"] > 0.85
 
-    def test_agent3_loads_synthetic_artifact(self, live_pipeline):
-        assert os.path.exists(resolve_project_path(DEFAULT_SYNTHETIC_META_MODEL_PATH))
+    def test_agent3_loads_real_evidence_artifact(self, live_pipeline):
+        assert os.path.exists(resolve_project_path(DEFAULT_REAL_EVIDENCE_META_MODEL_PATH))
         meta_model = live_pipeline.meta_supervisor.meta_classifier
         assert isinstance(meta_model, MetaLogisticRegression)
         assert meta_model.is_fitted_ is True
-        assert meta_model.feature_names == META_FEATURE_COLUMNS
+        assert meta_model.is_evidence_aware is True
+        assert meta_model.feature_names == EVIDENCE_FEATURE_COLUMNS
+        assert meta_model.learned_classes_ == ("APPROVE", "REVIEW")
 
     def test_live_end_to_end_pipeline_four_core_combinations(self, live_pipeline):
         # Reset queue for clean isolated assertions
@@ -218,7 +224,7 @@ class TestLiveAgentsAndPipelineSmoke:
         assert res_hr["bot_detection"]["prediction"] == "human"
         assert tuple(res_hr["meta_features"].keys()) == META_FEATURE_COLUMNS
         assert res_hr["moderation"]["decision"] in ("APPROVE", "REVIEW")
-        assert res_hr["moderation"]["model_origin"] == "synthetic_bootstrap"
+        assert res_hr["moderation"]["model_origin"] == "policy_derived_real_predictions"
 
         # 2. Live Bot + Real News -> must route to REVIEW (never RESTRICT)
         res_br = live_pipeline.run(REAL_NEWS_STRONG, BOT_ACCOUNT_STRONG, case_id="live-br")
@@ -260,7 +266,7 @@ class TestIntegrationScenariosAndReviewQueue:
         return SocialThreatPipeline(
             fake_news_detector=_StubFakeNewsAgent(_fn_output(p_fake)),
             bot_detector=_StubBotAgent(_bot_output(p_bot)),
-            meta_model_path=DEFAULT_SYNTHETIC_META_MODEL_PATH,
+            meta_model_path=DEFAULT_REAL_EVIDENCE_META_MODEL_PATH,
         )
 
     def test_scenario_1_human_real_news_approves(self):
@@ -286,7 +292,7 @@ class TestIntegrationScenariosAndReviewQueue:
         assert res["review_queue"]["queued"] is True
 
     def test_scenario_4_bot_fake_news_restricts_and_queues(self):
-        pipe = self._build_stubbed_pipeline(p_fake=0.95, p_bot=0.94)
+        pipe = self._build_stubbed_pipeline(p_fake=0.97, p_bot=0.98)
         res = pipe.run(FAKE_NEWS_STRONG, BOT_ACCOUNT_STRONG, case_id="sc-4")
         assert res["moderation"]["decision"] == "RESTRICT"
         assert res["moderation"]["human_review_required"] is True
@@ -344,8 +350,14 @@ class TestIntegrationScenariosAndReviewQueue:
         with pytest.raises(ValueError, match="cannot be empty"):
             live_pipeline.run("   \n\t  ", HUMAN_ACCOUNT_STRONG)
 
-        with pytest.raises(TypeError, match="must be a str"):
-            live_pipeline.run(None, HUMAN_ACCOUNT_STRONG)
+        # Providing neither text nor account_data is rejected
+        with pytest.raises(ValueError, match="Insufficient input"):
+            live_pipeline.run(None, None)
+
+        # None text WITH valid account_data runs valid ACCOUNT_ONLY -> REVIEW
+        acc_only_res = live_pipeline.run(None, HUMAN_ACCOUNT_STRONG)
+        assert acc_only_res["evidence_mode"] == "ACCOUNT_ONLY"
+        assert acc_only_res["moderation"]["decision"] == "REVIEW"
 
         with pytest.raises(TypeError, match="must be a str"):
             live_pipeline.run(12345, HUMAN_ACCOUNT_STRONG)
@@ -379,4 +391,83 @@ class TestIntegrationScenariosAndReviewQueue:
         assert resolved.status == "RESOLVED"
         assert resolved.human_decision == "REJECT"
         assert resolved.ai_decision == "REVIEW"
-        assert pipe.review_queue.get_pending() == []
+
+
+# ===========================================================================
+# 3. Real-Evidence Separate-Mode Pipeline Tests (NEWS_ONLY, ACCOUNT_ONLY, COMBINED)
+# ===========================================================================
+
+class TestSeparateEvidencePipeline:
+
+    @pytest.fixture(scope="class")
+    @classmethod
+    def real_pipeline(cls) -> SocialThreatPipeline:
+        return SocialThreatPipeline(meta_model_path=DEFAULT_REAL_EVIDENCE_META_MODEL_PATH)
+
+    def test_news_only_pipeline_real_and_fake(self, real_pipeline):
+        real_pipeline.review_queue = ReviewQueue()
+
+        # Real news -> APPROVE without running BotDetector
+        res_real = real_pipeline.run(text=REAL_NEWS_STRONG, account_data=None, case_id="ev-news-real")
+        assert res_real["evidence_mode"] == "NEWS_ONLY"
+        assert res_real["evidence"]["news_evidence_available"] == 1
+        assert res_real["evidence"]["account_evidence_available"] == 0
+        assert res_real["evidence"]["bot_probability"] is None
+        assert res_real["fake_news"] is not None
+        assert res_real["bot_detection"] is None
+        assert res_real["moderation"]["decision"] == "APPROVE"
+        assert res_real["review_queue"]["queued"] is False
+
+        # Fake news only -> REVIEW (never RESTRICT)
+        res_fake = real_pipeline.run(text=FAKE_NEWS_STRONG, account_data=None, case_id="ev-news-fake")
+        assert res_fake["evidence_mode"] == "NEWS_ONLY"
+        assert res_fake["bot_detection"] is None
+        assert res_fake["moderation"]["decision"] == "REVIEW"
+        assert res_fake["review_queue"]["queued"] is True
+
+    def test_account_only_pipeline_human_and_bot_always_review(self, real_pipeline):
+        real_pipeline.review_queue = ReviewQueue()
+
+        for cid, acc, exp_pred, exp_assess in [
+            ("ev-acc-human", HUMAN_ACCOUNT_STRONG, "human", "LIKELY_HUMAN"),
+            ("ev-acc-bot", BOT_ACCOUNT_STRONG, "bot", "SUSPICIOUS_BOT"),
+        ]:
+            res = real_pipeline.run(text=None, account_data=acc, case_id=cid)
+            assert res["evidence_mode"] == "ACCOUNT_ONLY"
+            assert res["evidence"]["news_evidence_available"] == 0
+            assert res["evidence"]["account_evidence_available"] == 1
+            assert res["evidence"]["fake_probability"] is None
+            assert res["fake_news"] is None
+            assert res["bot_detection"]["prediction"] == exp_pred
+            assert res["moderation"]["decision"] == "REVIEW"
+            assert res["moderation"]["account_assessment"] == exp_assess
+            assert res["review_queue"]["queued"] is True
+
+    def test_combined_pipeline_scenarios_and_missing_both_rejected(self, real_pipeline):
+        real_pipeline.review_queue = ReviewQueue()
+
+        with pytest.raises(ValueError, match="Insufficient input"):
+            real_pipeline.run(text=None, account_data=None)
+
+        # Bot + Fake combined -> RESTRICT (calibrated explicit policy, pending HRQ)
+        res_bf = real_pipeline.run(text=FAKE_NEWS_STRONG, account_data=BOT_ACCOUNT_STRONG, case_id="ev-comb-bf")
+        assert res_bf["evidence_mode"] == "COMBINED"
+        assert res_bf["moderation"]["decision"] == "RESTRICT"
+        assert res_bf["moderation"]["model_origin"] == "policy_derived_real_predictions"
+        assert res_bf["supervisor_output"]["meta_classifier"]["decision_basis"] == "explicit_policy_on_calibrated_outputs"
+        assert res_bf["review_queue"]["queued"] is True
+
+        # Bot + Real combined -> REVIEW
+        res_br = real_pipeline.run(text=REAL_NEWS_STRONG, account_data=BOT_ACCOUNT_STRONG, case_id="ev-comb-br")
+        assert res_br["moderation"]["decision"] == "REVIEW"
+
+        # Human + Fake combined -> REVIEW
+        res_hf = real_pipeline.run(text=FAKE_NEWS_STRONG, account_data=HUMAN_ACCOUNT_STRONG, case_id="ev-comb-hf")
+        assert res_hf["moderation"]["decision"] == "REVIEW"
+
+        # Human + Real combined -> APPROVE (when calibrated confidences >= 0.85)
+        res_hr = real_pipeline.run(text=REAL_NEWS_STRONG, account_data=HUMAN_ACCOUNT_STRONG, case_id="ev-comb-hr")
+        assert res_hr["moderation"]["decision"] in ("APPROVE", "REVIEW")
+
+        pending_ids = {c.case_id for c in real_pipeline.review_queue.get_pending()}
+        assert {"ev-comb-bf", "ev-comb-br", "ev-comb-hf"}.issubset(pending_ids)

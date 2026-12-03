@@ -5,7 +5,7 @@ Part 3 extends the Social Threat Intelligence project without altering or retrai
 
 - **Agent 1 (Frozen):** Multinomial Naive Bayes + TF-IDF (`fake` vs `real`).
 - **Agent 2 (Frozen):** PyTorch GRU (`bot` vs `human`).
-- **Agent 3 (Logistic Regression Meta-Classifier):** [`src/models/logistic_regression.py`](../src/models/logistic_regression.py) (`MetaLogisticRegression`) using `Pipeline([StandardScaler(), LogisticRegression(...)])` to predict `APPROVE`, `REVIEW`, or `RESTRICT`.
+- **Agent 3 (Evidence-Aware Logistic Regression Meta-Classifier):** [`src/models/logistic_regression.py`](../src/models/logistic_regression.py) (`MetaLogisticRegression`) using `EvidenceBasisTransformer` (11 masked basis features) + `Pipeline([StandardScaler(), LogisticRegression(...)])` plus companion News & Account `ModalityCalibrationLogReg` calibrators. Component C learns `APPROVE` and `REVIEW` from real single-modality predictions (`RESTRICT` is handled exclusively by the explicit Combined policy over calibrated outputs, never learned as a Component C class).
 - **Moderation Integration:** [`src/moderation/meta_supervisor.py`](../src/moderation/meta_supervisor.py) (`MetaSupervisorAgent`) wraps `MetaLogisticRegression` with safety guardrails, explainability, and [`ReviewQueue`](../src/moderation/human_review.py) support.
 
 ---
@@ -33,17 +33,20 @@ No paired Meta-Dataset exists in the repository yet. Before training the final M
    - `APPROVE`: Credible content + authentic human account + low ambiguity.
    - `REVIEW`: Uncertain content/account, human posting potential fake news, or bot posting factual/real news.
    - `RESTRICT`: Clear high-severity misinformation amplified by automated bot activity (temporary restriction pending review).
-4. Set `label_source = "human_annotated"` and record `annotator_id`.
-   - Any experimental `synthetic_bootstrap` rows are strictly rejected by `train_meta_classifier.py` unless `--allow-synthetic` is explicitly passed.
+4. For genuinely human-annotated datasets, set `label_source = "human_annotated"` and record `annotator_id`.
+   - Synthetic/simulated training rows are strictly rejected by `validate_meta_features_dataset()` and `validate_real_evidence_meta_dataset()`.
 
 ---
 
-## 4. Training & Evaluation Command (Once Labeled Data Exists)
+## 4. Real-Evidence Separate-Evidence Training & Evaluation
 
-1. Extract meta-features from frozen Agent 1 & Agent 2:
-   - Use `extract_and_save_meta_features()` in [`src/features/meta_features.py`](../src/features/meta_features.py), or pass raw paired CSV directly to `train_meta_classifier.py`.
-2. Train & evaluate (`StratifiedGroupKFold` / stratified split, scaler + classifier fitted on Train only):
+1. Extract real frozen Agent 1 (`NEWS_ONLY`) and held-out Agent 2 (`ACCOUNT_ONLY`) predictions:
    ```bash
-   python train_meta_classifier.py --input Data/processed/meta_dataset_labeled.csv
+   python -m src.data.evidence_meta_dataset
    ```
-3. Model artifact will be saved to `models/saved/meta_logreg_model.joblib`, enabling `MetaSupervisorAgent()` and [`src/evaluation/compare_models.py`](../src/evaluation/compare_models.py) comparisons against the Rule-Based Supervisor baseline.
+   This saves `Data/processed/meta_dataset_real_evidence.csv` with `label_source = "policy_derived"` (rule-generated strictly from inference-time evidence features, never human ground truth).
+2. Train Components A (News Calibration LR), B (Account Calibration LR), and C (Separate-Evidence Moderation LR on `11` masked basis features; learned classes: `APPROVE` and `REVIEW` only):
+   ```bash
+   python train_meta_classifier.py --real-evidence --input Data/processed/meta_dataset_real_evidence.csv
+   ```
+3. Model artifact is saved to `models/saved/meta_logreg_real_evidence.joblib`, enabling `MetaSupervisorAgent()`, `SocialThreatPipeline()`, and the Streamlit dashboard (`COMBINED` uses an explicit moderation policy over calibrated Agent 1 / Agent 2 outputs with guardrails).

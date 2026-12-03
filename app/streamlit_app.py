@@ -4,8 +4,8 @@ app/streamlit_app.py
 Social Threat Intelligence Platform — Streamlit Dashboard.
 
 Integrates the frozen Agent 1 (FakeNewsDetector), frozen Agent 2 (BotDetector),
-Agent 3 (synthetic-trained Logistic Regression Meta-Classifier + guardrails),
-and Human Review Queue via the unified SocialThreatPipeline interface.
+Agent 3 (Evidence-Aware Logistic Regression Calibrators + Moderation LR + Explicit
+Combined Policy & Guardrails), and Human Review Queue via SocialThreatPipeline.
 
 Run with:
     streamlit run app/streamlit_app.py
@@ -42,6 +42,9 @@ from src.detection.fake_news_detector import (  # noqa: E402
     FakeNewsDetector,
 )
 from src.models.logistic_regression import (  # noqa: E402
+    DEFAULT_REAL_EVIDENCE_META_MODEL_PATH,
+    EVIDENCE_FEATURE_COLUMNS,
+    EvidenceBasisTransformer,
     META_CLASSES,
     META_FEATURE_COLUMNS,
     MetaLogisticRegression,
@@ -52,7 +55,6 @@ from src.moderation.decision_engine import (  # noqa: E402
 )
 from src.moderation.human_review import ReviewQueue, VALID_HUMAN_DECISIONS  # noqa: E402
 from src.moderation.pipeline import (  # noqa: E402
-    DEFAULT_SYNTHETIC_META_MODEL_PATH,
     REQUIRED_ACCOUNT_METADATA_FIELDS,
     SocialThreatPipeline,
     validate_account_metadata,
@@ -68,6 +70,20 @@ PAGES: tuple[str, ...] = (
     "Human Review Queue",
     "System Information",
 )
+
+EVIDENCE_MODE_OPTIONS: tuple[str, ...] = (
+    "Combined (Post + Account)",
+    "News Only (Post Text)",
+    "Account Only (Account Metadata)",
+)
+
+
+def _fmt_prediction(pred: dict | None) -> str:
+    """Format an agent output for tables; unavailable evidence is never shown as 0%."""
+    if not pred:
+        return "Not evaluated"
+    return f"{str(pred.get('prediction', 'n/a')).upper()} ({float(pred.get('confidence', 0.0)):.2%})"
+
 
 DEMO_PRESETS: dict[str, dict[str, Any]] = {
     "Human + Real News": {
@@ -161,6 +177,7 @@ DEMO_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 _FORM_DEFAULTS: dict[str, Any] = {
+    "form_evidence_mode": EVIDENCE_MODE_OPTIONS[0],
     "form_case_id": "",
     "form_post_text": "",
     "form_screen_name": "",
@@ -223,17 +240,22 @@ def _clear_form() -> None:
         st.session_state[key] = default_val
 
 
+def _active_meta_model_path() -> str:
+    return _abs_path(DEFAULT_REAL_EVIDENCE_META_MODEL_PATH)
+
+
 @st.cache_resource(show_spinner=False)
 def load_cached_models() -> dict[str, Any]:
     """
-    Load frozen Agent 1, frozen Agent 2, and synthetic-trained Agent 3 once per server
-    process, catching errors cleanly so no raw stack traces leak to the UI.
+    Load frozen Agent 1, frozen Agent 2, and Agent 3 once per server process,
+    catching errors cleanly so no raw stack traces leak to the UI.
     """
     status: dict[str, Any] = {
         "ready": False,
         "fake_news_detector": None,
         "bot_detector": None,
         "meta_classifier": None,
+        "meta_model_path": None,
         "rule_supervisor_available": False,
         "errors": [],
     }
@@ -257,10 +279,10 @@ def load_cached_models() -> dict[str, Any]:
         logger.exception("Agent 2 (Bot Detection) model loading failed")
         status["errors"].append(f"Agent 2 (Bot Detection) load failed: {exc}")
 
+    meta_path = _active_meta_model_path()
     try:
-        status["meta_classifier"] = MetaLogisticRegression.load(
-            _abs_path(DEFAULT_SYNTHETIC_META_MODEL_PATH)
-        )
+        status["meta_classifier"] = MetaLogisticRegression.load(meta_path)
+        status["meta_model_path"] = meta_path
     except Exception as exc:
         logger.exception("Agent 3 (Decision & Moderation Agent) model loading failed")
         status["errors"].append(f"Agent 3 (Decision & Moderation Agent) load failed: {exc}")
@@ -288,7 +310,7 @@ def get_session_pipeline(models: dict[str, Any]) -> SocialThreatPipeline | None:
         fake_news_detector=models["fake_news_detector"],
         bot_detector=models["bot_detector"],
         meta_classifier=models["meta_classifier"],
-        meta_model_path=_abs_path(DEFAULT_SYNTHETIC_META_MODEL_PATH),
+        meta_model_path=models.get("meta_model_path") or _active_meta_model_path(),
         review_queue=st.session_state["review_queue"],
     )
 
@@ -360,6 +382,8 @@ def render_analysis_result_cards(record: dict[str, Any]) -> None:
     meta_feats = record["meta_features"]
 
     decision = mod["decision"]
+    mode_label = record.get("evidence_mode", "COMBINED")
+    st.caption(f"Evidence mode: **{mode_label}**")
     if decision == "APPROVE":
         st.success(f"Final Moderation Decision: **APPROVE** (Case `{record['case_id']}`)")
     elif decision == "REVIEW":
@@ -378,23 +402,29 @@ def render_analysis_result_cards(record: dict[str, Any]) -> None:
     with col1:
         st.markdown('<div class="sti-card">', unsafe_allow_html=True)
         st.subheader("Agent 1 — Fake News")
-        st.metric("Prediction", fn["prediction"].upper())
-        st.metric("Confidence", f"{fn['confidence']:.2%}")
-        st.write(f"**Fake Probability:** `{fn['scores']['fake']:.4f}`")
-        st.progress(min(max(float(fn["scores"]["fake"]), 0.0), 1.0))
-        st.write(f"**Real Probability:** `{fn['scores']['real']:.4f}`")
-        st.progress(min(max(float(fn["scores"]["real"]), 0.0), 1.0))
+        if fn is None:
+            st.info("Not evaluated — news evidence was not provided.")
+        else:
+            st.metric("Prediction", fn["prediction"].upper())
+            st.metric("Confidence", f"{fn['confidence']:.2%}")
+            st.write(f"**Fake Probability:** `{fn['scores']['fake']:.4f}`")
+            st.progress(min(max(float(fn["scores"]["fake"]), 0.0), 1.0))
+            st.write(f"**Real Probability:** `{fn['scores']['real']:.4f}`")
+            st.progress(min(max(float(fn["scores"]["real"]), 0.0), 1.0))
         st.markdown("</div>", unsafe_allow_html=True)
 
     with col2:
         st.markdown('<div class="sti-card">', unsafe_allow_html=True)
         st.subheader("Agent 2 — Bot Detection")
-        st.metric("Prediction", bd["prediction"].upper())
-        st.metric("Confidence", f"{bd['confidence']:.2%}")
-        st.write(f"**Bot Probability:** `{bd['scores']['bot']:.4f}`")
-        st.progress(min(max(float(bd["scores"]["bot"]), 0.0), 1.0))
-        st.write(f"**Human Probability:** `{bd['scores']['human']:.4f}`")
-        st.progress(min(max(float(bd["scores"]["human"]), 0.0), 1.0))
+        if bd is None:
+            st.info("Not evaluated — account evidence was not provided.")
+        else:
+            st.metric("Prediction", bd["prediction"].upper())
+            st.metric("Confidence", f"{bd['confidence']:.2%}")
+            st.write(f"**Bot Probability:** `{bd['scores']['bot']:.4f}`")
+            st.progress(min(max(float(bd["scores"]["bot"]), 0.0), 1.0))
+            st.write(f"**Human Probability:** `{bd['scores']['human']:.4f}`")
+            st.progress(min(max(float(bd["scores"]["human"]), 0.0), 1.0))
         st.markdown("</div>", unsafe_allow_html=True)
 
     with col3:
@@ -405,33 +435,82 @@ def render_analysis_result_cards(record: dict[str, Any]) -> None:
         m1, m2 = st.columns(2)
         m1.metric("Risk Score", f"{mod['risk_score']:.2f} / 100")
         m2.metric("Risk Level", mod["risk_level"])
-        st.metric("Decision Confidence", f"{mod['confidence']:.2%}")
+        is_rule_override = bool(mod.get("guardrail_applied") and decision == "REVIEW")
+        st.metric(
+            "Policy Score (Heuristic)",
+            "N/A — Rule Override" if is_rule_override else f"{mod['confidence']:.2%}",
+        )
+        if is_rule_override:
+            st.caption(
+                "A deterministic safety guardrail or polarity-disagreement override routed this "
+                "case to REVIEW; heuristic confidence is omitted rather than shown as 100%."
+            )
         st.write(
             f"**Guardrail Override:** `{'Yes' if mod['guardrail_applied'] else 'No'}` "
             f"| **Human Review:** `{'Required' if mod['human_review_required'] else 'Not required'}`"
         )
+        if mod.get("account_assessment"):
+            st.write(f"**Account Assessment:** `{mod['account_assessment']}`")
         if rq["queued"]:
             st.info(f"Queued for review: `{rq['case_id']}` ({rq['status']})")
         st.markdown("</div>", unsafe_allow_html=True)
 
-    with st.expander("Explanation, Review Reasons & Meta-Classifier Features", expanded=True):
+    with st.expander("Explanation, Review Reasons & Evidence Features", expanded=True):
         st.markdown("**Moderation Reasons:**")
         for reason in mod["reasons"]:
             st.write(f"- {reason}")
 
         c_prob, c_feat = st.columns(2)
         with c_prob:
-            st.markdown("**Decision & Moderation Agent — Class Probabilities:**")
-            prob_df = pd.DataFrame(
-                [{"Decision": k, "Probability": v} for k, v in mod["probabilities"].items()]
-            )
+            if mod.get("decision_basis") == "explicit_policy_on_calibrated_outputs":
+                st.markdown("**Explicit Combined Policy — Policy Allocation Weights:**")
+                st.caption(
+                    "Policy-derived heuristic weights computed from independent calibrated Agent 1 & Agent 2 outputs "
+                    "(NOT probabilities from a jointly trained classifier and NOT statistically calibrated joint confidence)."
+                )
+                weight_col = "Policy Allocation Weight"
+            else:
+                learned_cls = mod.get("learned_classes") or ["APPROVE", "REVIEW"]
+                st.markdown("**Component C (Separate-Evidence LR) — Policy Allocation Weights:**")
+                st.caption(
+                    f"Classes actually learned by Component C on `policy_derived` labels: `{', '.join(learned_cls)}` "
+                    "(RESTRICT is not a learned class; values reflect policy-label weights, not human accuracy)."
+                )
+                weight_col = "Policy Allocation Weight"
+            if is_rule_override:
+                st.info(
+                    "Rule Override active: safety guardrail or raw/calibrated polarity check forced "
+                    "REVIEW. Genuine statistical confidence is not reported for rule overrides."
+                )
+                prob_rows = [
+                    {
+                        "Decision": k,
+                        weight_col: "N/A — Rule Override" if k == "REVIEW" else f"{v:.4f}",
+                    }
+                    for k, v in mod["probabilities"].items()
+                ]
+            else:
+                prob_rows = [
+                    {"Decision": k, weight_col: f"{v:.4f}"}
+                    for k, v in mod["probabilities"].items()
+                ]
+            prob_df = pd.DataFrame(prob_rows)
             st.dataframe(prob_df, hide_index=True, width="stretch")
         with c_feat:
-            st.markdown("**Extracted 6 Meta-Features:**")
-            feat_df = pd.DataFrame(
-                [{"Feature": k, "Value": v} for k, v in meta_feats.items()]
-            )
-            st.dataframe(feat_df, hide_index=True, width="stretch")
+            ev_data = record.get("evidence") or meta_feats
+            st.markdown("**Evidence Input Signals & Availability Masks:**")
+            feat_rows = []
+            for k, v in ev_data.items():
+                if v is None:
+                    val_str = "Unavailable"
+                elif k.endswith("_available"):
+                    val_str = str(int(v))
+                elif isinstance(v, (int, float)):
+                    val_str = f"{float(v):.6f}"
+                else:
+                    val_str = str(v)
+                feat_rows.append({"Feature": k, "Value": val_str})
+            st.dataframe(pd.DataFrame(feat_rows), hide_index=True, width="stretch")
 
 
 def render_overview_page() -> None:
@@ -446,8 +525,10 @@ def render_overview_page() -> None:
     approved = sum(1 for r in history if r["moderation"]["decision"] == "APPROVE")
     review = sum(1 for r in history if r["moderation"]["decision"] == "REVIEW")
     restrict = sum(1 for r in history if r["moderation"]["decision"] == "RESTRICT")
-    bots = sum(1 for r in history if r["bot_detection"]["prediction"] == "bot")
-    fakes = sum(1 for r in history if r["fake_news"]["prediction"] == "fake")
+    bots = sum(1 for r in history if r["bot_detection"] and r["bot_detection"]["prediction"] == "bot")
+    fakes = sum(1 for r in history if r["fake_news"] and r["fake_news"]["prediction"] == "fake")
+    n_acc = sum(1 for r in history if r["bot_detection"])
+    n_news = sum(1 for r in history if r["fake_news"])
 
     c1, c2, c3, c4, c5, c6 = st.columns(6)
     c1.metric("Total Analyzed", total)
@@ -496,7 +577,7 @@ def render_overview_page() -> None:
 
     with ch2:
         st.subheader("Bot vs Human")
-        humans = total - bots
+        humans = n_acc - bots
         bot_df = pd.DataFrame(
             {"Account Class": ["Human", "Bot"], "Count": [humans, bots]}
         )
@@ -518,7 +599,7 @@ def render_overview_page() -> None:
 
     with ch3:
         st.subheader("Fake vs Real News")
-        reals = total - fakes
+        reals = n_news - fakes
         fn_df = pd.DataFrame(
             {"News Class": ["Real", "Fake"], "Count": [reals, fakes]}
         )
@@ -543,8 +624,15 @@ def render_overview_page() -> None:
         {
             "Timestamp (UTC)": item["analyzed_at"],
             "Case ID": item["case_id"],
-            "Agent 1 (News)": f"{item['fake_news']['prediction'].upper()} ({item['fake_news']['confidence']:.2%})",
-            "Agent 2 (Account)": f"{item['bot_detection']['prediction'].upper()} ({item['bot_detection']['confidence']:.2%})",
+            "Evidence Mode": item.get("evidence_mode", "COMBINED"),
+            "Agent 1 (News)": (
+                f"{item['fake_news']['prediction'].upper()} ({item['fake_news']['confidence']:.2%})"
+                if item["fake_news"] else "Not evaluated"
+            ),
+            "Agent 2 (Account)": (
+                f"{item['bot_detection']['prediction'].upper()} ({item['bot_detection']['confidence']:.2%})"
+                if item["bot_detection"] else "Not evaluated"
+            ),
             "Moderation Decision": item["moderation"]["decision"],
             "Risk Score": item["moderation"]["risk_score"],
             "Risk Level": item["moderation"]["risk_level"],
@@ -570,6 +658,16 @@ def render_analyze_page(pipeline: SocialThreatPipeline | None, models: dict[str,
             st.warning(err)
         return
 
+    evidence_choice = st.radio(
+        "Evidence Mode",
+        options=list(EVIDENCE_MODE_OPTIONS),
+        key="form_evidence_mode",
+        horizontal=True,
+        help="Missing evidence is never treated as a zero probability.",
+    )
+    use_news = evidence_choice in ("Combined (Post + Account)", "News Only (Post Text)")
+    use_account = evidence_choice in ("Combined (Post + Account)", "Account Only (Account Metadata)")
+
     st.markdown("**Quick-Fill Test Presets (optional):**")
     p_cols = st.columns(5)
     for idx, preset_name in enumerate(DEMO_PRESETS):
@@ -592,19 +690,24 @@ def render_analyze_page(pipeline: SocialThreatPipeline | None, models: dict[str,
             )
         with col_txt:
             post_text = st.text_area(
-                "Post Text *",
+                "Post Text *" if use_news else "Post Text (not used in Account Only mode)",
                 key="form_post_text",
                 height=110,
                 placeholder="Paste the news headline or social media post text...",
+                disabled=not use_news,
             )
 
-        st.subheader("Account Information (All 13 Raw Fields Required)")
+        st.subheader(
+            "Account Information (All 13 Raw Fields Required)"
+            if use_account else "Account Information (not used in News Only mode)"
+        )
         c1, c2 = st.columns(2)
         with c1:
             screen_name = st.text_input(
-                "Screen Name (@handle without @) *",
+                "Screen Name (@handle without @) *" if use_account else "Screen Name (not used in News Only mode)",
                 key="form_screen_name",
                 placeholder="e.g., econ_correspondent",
+                disabled=not use_account,
             )
             followers_count = st.number_input(
                 "Followers Count *",
@@ -612,6 +715,7 @@ def render_analyze_page(pipeline: SocialThreatPipeline | None, models: dict[str,
                 step=1,
                 key="form_followers_count",
                 placeholder="Enter followers count",
+                disabled=not use_account,
             )
             friends_count = st.number_input(
                 "Friends (Following) Count *",
@@ -619,6 +723,7 @@ def render_analyze_page(pipeline: SocialThreatPipeline | None, models: dict[str,
                 step=1,
                 key="form_friends_count",
                 placeholder="Enter following count",
+                disabled=not use_account,
             )
             statuses_count = st.number_input(
                 "Total Statuses (Tweets) Count *",
@@ -626,6 +731,7 @@ def render_analyze_page(pipeline: SocialThreatPipeline | None, models: dict[str,
                 step=1,
                 key="form_statuses_count",
                 placeholder="Enter statuses count",
+                disabled=not use_account,
             )
             favourites_count = st.number_input(
                 "Favourites (Likes) Count *",
@@ -633,6 +739,7 @@ def render_analyze_page(pipeline: SocialThreatPipeline | None, models: dict[str,
                 step=1,
                 key="form_favourites_count",
                 placeholder="Enter favourites count",
+                disabled=not use_account,
             )
 
         with c2:
@@ -643,6 +750,7 @@ def render_analyze_page(pipeline: SocialThreatPipeline | None, models: dict[str,
                 format="%.2f",
                 key="form_average_tweets_per_day",
                 placeholder="Enter avg tweets/day",
+                disabled=not use_account,
             )
             account_age_days = st.number_input(
                 "Account Age (Days) *",
@@ -650,40 +758,47 @@ def render_analyze_page(pipeline: SocialThreatPipeline | None, models: dict[str,
                 step=1,
                 key="form_account_age_days",
                 placeholder="Enter account age in days",
+                disabled=not use_account,
             )
             d_col, t_col = st.columns(2)
             created_date = d_col.date_input(
                 "Account Created Date *",
                 key="form_created_date",
+                disabled=not use_account,
             )
             created_time = t_col.time_input(
                 "Account Created Time *",
                 key="form_created_time",
+                disabled=not use_account,
             )
             description = st.text_area(
                 "Profile Bio / Description * (blank string allowed if bio is empty)",
                 key="form_description",
                 height=78,
                 placeholder="Enter account bio or leave empty if account has no bio",
+                disabled=not use_account,
             )
 
         b1, b2, b3, b4 = st.columns(4)
-        verified = b1.checkbox("Verified Account", key="form_verified")
-        default_profile = b2.checkbox("Default Profile Theme", key="form_default_profile")
-        default_profile_image = b3.checkbox("Default Profile Avatar", key="form_default_profile_image")
-        geo_enabled = b4.checkbox("Geolocation Enabled", key="form_geo_enabled")
+        verified = b1.checkbox("Verified Account", key="form_verified", disabled=not use_account)
+        default_profile = b2.checkbox("Default Profile Theme", key="form_default_profile", disabled=not use_account)
+        default_profile_image = b3.checkbox("Default Profile Avatar", key="form_default_profile_image", disabled=not use_account)
+        geo_enabled = b4.checkbox("Geolocation Enabled", key="form_geo_enabled", disabled=not use_account)
 
         submitted = st.form_submit_button("Analyze Post", type="primary", width="stretch")
 
     if submitted:
-        if created_date is None or created_time is None:
+        if use_account and (created_date is None or created_time is None):
             st.error(
                 "Please select both **Account Created Date** and **Account Created Time** "
                 "before running analysis."
             )
             return
 
-        created_at_str = f"{created_date.isoformat()} {created_time.strftime('%H:%M:%S')}"
+        created_at_str = (
+            f"{created_date.isoformat()} {created_time.strftime('%H:%M:%S')}"
+            if use_account else ""
+        )
         account_data = {
             "followers_count": followers_count,
             "friends_count": friends_count,
@@ -699,10 +814,14 @@ def render_analyze_page(pipeline: SocialThreatPipeline | None, models: dict[str,
             "description": description if description is not None else "",
             "screen_name": screen_name,
         }
+        post_text_in = post_text if use_news else None
+        account_data_in = account_data if use_account else None
 
         try:
-            validate_post_text(post_text)
-            validate_account_metadata(account_data)
+            if post_text_in is not None:
+                validate_post_text(post_text_in)
+            if account_data_in is not None:
+                validate_account_metadata(account_data_in)
         except (TypeError, ValueError) as exc:
             logger.exception("Analyze Post input validation failed")
             st.error(f"Input validation failed: {exc}")
@@ -725,8 +844,8 @@ def render_analyze_page(pipeline: SocialThreatPipeline | None, models: dict[str,
         with st.spinner("Running Agent 1, Agent 2, and Agent 3 moderation pipeline..."):
             try:
                 result = pipeline.run(
-                    text=post_text,
-                    account_data=account_data,
+                    text=post_text_in,
+                    account_data=account_data_in,
                     case_id=effective_case_id,
                     enqueue_review=True,
                 )
@@ -747,8 +866,8 @@ def render_analyze_page(pipeline: SocialThreatPipeline | None, models: dict[str,
         record = {
             "case_id": effective_case_id,
             "analyzed_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-            "post_text": post_text,
-            "account_screen_name": screen_name,
+            "post_text": post_text if use_news else "(not provided - Account Only mode)",
+            "account_screen_name": screen_name if use_account else "(not provided)",
             **result,
         }
         st.session_state["latest_result"] = record
@@ -810,14 +929,8 @@ def render_human_review_queue_page() -> None:
                 "AI Decision": c.ai_decision,
                 "Risk Level": c.risk_level,
                 "Risk Score": c.risk_score,
-                "Agent 1 (Fake News)": (
-                    f"{c.input_predictions.get('fake_news', {}).get('prediction', 'n/a').upper()} "
-                    f"({c.input_predictions.get('fake_news', {}).get('confidence', 0.0):.2%})"
-                ),
-                "Agent 2 (Bot Detection)": (
-                    f"{c.input_predictions.get('bot_detection', {}).get('prediction', 'n/a').upper()} "
-                    f"({c.input_predictions.get('bot_detection', {}).get('confidence', 0.0):.2%})"
-                ),
+                "Agent 1 (Fake News)": _fmt_prediction(c.input_predictions.get("fake_news")),
+                "Agent 2 (Bot Detection)": _fmt_prediction(c.input_predictions.get("bot_detection")),
                 "Review Reasons": " | ".join(c.review_reasons),
             }
             for c in pending
@@ -840,16 +953,22 @@ def render_human_review_queue_page() -> None:
             unsafe_allow_html=True,
         )
 
-        fn_pred = case.input_predictions.get("fake_news", {})
-        bd_pred = case.input_predictions.get("bot_detection", {})
+        fn_pred = case.input_predictions.get("fake_news") or {}
+        bd_pred = case.input_predictions.get("bot_detection") or {}
 
         c_a1, c_a2 = st.columns(2)
         with c_a1:
             st.markdown("**Agent 1 Output (Fake News Detection):**")
-            st.json(fn_pred)
+            if fn_pred:
+                st.json(fn_pred)
+            else:
+                st.info("Not evaluated — news evidence was not provided.")
         with c_a2:
             st.markdown("**Agent 2 Output (Bot Detection):**")
-            st.json(bd_pred)
+            if bd_pred:
+                st.json(bd_pred)
+            else:
+                st.info("Not evaluated — account evidence was not provided.")
 
         st.markdown("**Review Reasons:**")
         for r in case.review_reasons:
@@ -928,7 +1047,16 @@ def render_system_info_page(models: dict[str, Any]) -> None:
     s1, s2, s3, s4 = st.columns(4)
     s1.metric("Pipeline Status", "Operational" if models.get("ready") else "Unavailable")
     s2.metric("Agents Loaded", f"{loaded_agents} / 3")
-    s3.metric("Moderation Classes", ", ".join(META_CLASSES))
+    meta_obj = models.get("meta_classifier")
+    learned_classes = (
+        tuple(getattr(meta_obj, "learned_classes_", ()) or ())
+        if meta_obj is not None
+        else ("APPROVE", "REVIEW")
+    )
+    s3.metric(
+        "Component C Learned Classes",
+        ", ".join(learned_classes) if learned_classes else "APPROVE, REVIEW",
+    )
     s4.metric(
         "Human Review Queue",
         f"{len(queue.get_pending())} Pending / {len(queue.get_resolved())} Resolved",
@@ -949,7 +1077,11 @@ def render_system_info_page(models: dict[str, Any]) -> None:
         },
         {
             "Component": "Agent 3 — Decision & Moderation Agent",
-            "Role & Architecture": "Logistic Regression Meta-Classifier (6 meta-features) + Safety Guardrails",
+            "Role & Architecture": (
+                "News Calibration LR + Account Calibration LR + Separate-Evidence Moderation LR "
+                "(11 transformed/masked evidence basis features; learned classes: APPROVE, REVIEW only) "
+                "+ Explicit Combined Policy & Safety Guardrails"
+            ),
             "Status": "Loaded & Active" if models.get("meta_classifier") is not None else "Load Error",
         },
         {
@@ -974,24 +1106,47 @@ def render_system_info_page(models: dict[str, Any]) -> None:
     st.subheader("Moderation Decision Classes & Available Features")
     col_cls, col_feat = st.columns(2)
     with col_cls:
-        st.markdown("**Moderation Decision Classes**")
+        st.markdown("**System Moderation Outcomes & Component Sources**")
         class_rows = [
-            {"Class": "APPROVE", "Meaning": "Benign content and human account with high confidence."},
-            {"Class": "REVIEW", "Meaning": "Single-signal threat, conflicting signals, or uncertain predictions routed for manual review."},
-            {"Class": "RESTRICT", "Meaning": "High-confidence misinformation combined with bot activity, flagged for temporary restriction pending review."},
+            {
+                "Class": "APPROVE",
+                "Source": "Learned by Component C (NEWS_ONLY) & Explicit Combined Policy",
+                "Meaning": "High-confidence real news (NEWS_ONLY) or high-confidence real + human (COMBINED).",
+            },
+            {
+                "Class": "REVIEW",
+                "Source": "Learned by Component C (NEWS_ONLY / ACCOUNT_ONLY) & Explicit Combined Policy",
+                "Meaning": "Account-only evidence, fake news alone, single-signal threat, or uncertain predictions routed for manual review.",
+            },
+            {
+                "Class": "RESTRICT",
+                "Source": "Explicit Combined Policy ONLY (not learned by Component C)",
+                "Meaning": "High-confidence calibrated misinformation combined with bot activity, flagged for temporary restriction pending review.",
+            },
         ]
         st.dataframe(pd.DataFrame(class_rows), hide_index=True, width="stretch")
         st.write(
+            f"**Policy Outcomes:** `{', '.join(META_CLASSES)}` &nbsp;|&nbsp; "
             f"**Risk Levels:** `{', '.join(VALID_RISK_LEVELS)}` &nbsp;|&nbsp; "
             f"**Human Reviewer Decisions:** `{', '.join(VALID_HUMAN_DECISIONS)}`"
         )
 
     with col_feat:
-        st.markdown("**Agent 3 — Decision & Moderation Agent Features (6)**")
+        st.markdown("**Agent 3 — Raw Evidence Schema (6) -> Basis Features (11)**")
+        active_feats = (
+            list(EVIDENCE_FEATURE_COLUMNS)
+            if getattr(meta_obj, "is_evidence_aware", True)
+            else list(META_FEATURE_COLUMNS)
+        )
         st.dataframe(
-            pd.DataFrame({"Meta-Feature": list(META_FEATURE_COLUMNS)}),
+            pd.DataFrame({"Evidence Input Field": active_feats}),
             hide_index=True,
             width="stretch",
+        )
+        st.caption(
+            "Component C transforms these 6 raw evidence fields + availability masks into "
+            f"{len(EvidenceBasisTransformer.BASIS_NAMES)} masked basis features: "
+            f"`{', '.join(EvidenceBasisTransformer.BASIS_NAMES)}`."
         )
 
     with st.expander("Available Raw & Engineered Agent 2 Features", expanded=False):

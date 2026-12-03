@@ -25,18 +25,19 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
+from src.data.evidence_meta_dataset import (
+    REAL_EVIDENCE_DATASET_DEFAULT_PATH,
+    compute_text_group_id,
+    derive_policy_moderation_label,
+    load_cleaned_agent1_news_dataframe,
+    normalize_article_text,
+)
 from src.data.meta_dataset import (
     ANNOTATION_TEMPLATE_COLUMNS,
     create_annotation_template,
     validate_meta_features_dataset,
     validate_raw_meta_dataset,
-)
-from src.data.synthetic_meta_dataset import (
-    SYNTHETIC_DATASET_DEFAULT_PATH,
-    TARGET_LABEL_COUNTS,
-    assign_synthetic_moderation_label,
-    generate_synthetic_meta_dataset,
-    save_synthetic_meta_dataset,
+    validate_real_evidence_meta_dataset,
 )
 from src.utils.helpers import resolve_project_path
 from src.evaluation.compare_models import (
@@ -45,17 +46,28 @@ from src.evaluation.compare_models import (
 )
 from src.features.meta_features import build_meta_features_dataframe
 from src.models.logistic_regression import (
+    DEFAULT_REAL_EVIDENCE_META_MODEL_PATH,
+    EVIDENCE_FEATURE_COLUMNS,
+    EvidenceBasisTransformer,
     META_CLASSES,
     META_FEATURE_COLUMNS,
     MetaLogisticRegression,
+    ModalityCalibrationLogReg,
+    extract_evidence_features,
     extract_meta_features_from_outputs,
+    validate_and_prepare_evidence_array,
 )
 from src.moderation import (
     MetaSupervisorAgent,
     ReviewQueue,
     SupervisorAgent,
 )
-from train_meta_classifier import train_from_csv, train_from_dataframe
+from train_meta_classifier import (
+    assign_meta_splits,
+    train_from_csv,
+    train_from_dataframe,
+    train_real_evidence_agent3,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -420,120 +432,10 @@ class TestMetaSupervisorIntegration:
 
 
 # ===========================================================================
-# 6. 5,000-Row Synthetic Meta-Dataset & Proof-of-Concept Training Tests
+# 6. Cross-Version Compatibility Test (Real-Evidence Artifact)
 # ===========================================================================
 
-class TestSyntheticMetaDatasetAndTraining:
-
-    def test_generate_synthetic_dataset_exact_shape_and_label_counts(self):
-        df = generate_synthetic_meta_dataset(n_samples=5000, random_state=42)
-        assert len(df) == 5000
-        assert df["case_id"].nunique() == 5000
-        assert df["source_text_id"].nunique() == 5000
-        assert df["source_account_id"].nunique() == 5000
-
-        counts = df["moderation_label"].value_counts().to_dict()
-        assert counts == TARGET_LABEL_COUNTS
-        assert counts["APPROVE"] == 2250
-        assert counts["REVIEW"] == 1750
-        assert counts["RESTRICT"] == 1000
-
-    def test_synthetic_dataset_feature_ranges_confidences_and_scenarios(self):
-        df = generate_synthetic_meta_dataset(n_samples=5000, random_state=42)
-
-        for col in META_FEATURE_COLUMNS:
-            assert (df[col] >= 0.0).all() and (df[col] <= 1.0).all()
-
-        assert (df["fake_news_confidence"] >= 0.5).all()
-        assert (df["bot_confidence"] >= 0.5).all()
-
-        expected_fn_conf = np.maximum(df["fake_probability"], 1.0 - df["fake_probability"]).round(6)
-        expected_bot_conf = np.maximum(df["bot_probability"], 1.0 - df["bot_probability"]).round(6)
-        expected_min_conf = np.minimum(expected_fn_conf, expected_bot_conf).round(6)
-        expected_interaction = (df["fake_probability"] * df["bot_probability"]).round(6)
-
-        assert np.allclose(df["fake_news_confidence"], expected_fn_conf, atol=1e-6)
-        assert np.allclose(df["bot_confidence"], expected_bot_conf, atol=1e-6)
-        assert np.allclose(df["min_agent_confidence"], expected_min_conf, atol=1e-6)
-        assert np.allclose(df["threat_interaction"], expected_interaction, atol=1e-6)
-
-        # Verify diverse scenario combinations are present
-        bot_real = ((df["bot_probability"] >= 0.5) & (df["fake_probability"] < 0.5)).sum()
-        human_fake = ((df["bot_probability"] < 0.5) & (df["fake_probability"] >= 0.5)).sum()
-        bot_fake = ((df["bot_probability"] >= 0.5) & (df["fake_probability"] >= 0.5)).sum()
-        human_real = ((df["bot_probability"] < 0.5) & (df["fake_probability"] < 0.5)).sum()
-        low_conf = (df["min_agent_confidence"] < 0.70).sum()
-
-        assert bot_real > 0 and human_fake > 0 and bot_fake > 0 and human_real > 0 and low_conf > 0
-        # Bot + Real News must never receive RESTRICT under the documented policy
-        assert (df.loc[(df["bot_probability"] >= 0.5) & (df["fake_probability"] < 0.5), "moderation_label"] != "RESTRICT").all()
-
-        # Verify every row adheres strictly to assign_synthetic_moderation_label
-        policy_labels = [
-            assign_synthetic_moderation_label(pf, pb)
-            for pf, pb in zip(df["fake_probability"], df["bot_probability"])
-        ]
-        assert list(df["moderation_label"]) == policy_labels
-
-    def test_synthetic_metadata_and_strict_human_rejection(self):
-        df = generate_synthetic_meta_dataset(n_samples=5000, random_state=42)
-        assert (df["is_synthetic"] == True).all()
-        assert (df["data_origin"] == "synthetic").all()
-        assert (df["label_source"] == "synthetic_bootstrap").all()
-
-        # Default human-only validation must reject synthetic data
-        with pytest.raises(ValueError, match="synthetic_bootstrap"):
-            validate_meta_features_dataset(df, require_labels=True, require_human_annotated=True)
-
-        # Even if label_source were forged, is_synthetic/data_origin mismatch is rejected
-        tampered = df.head(5).copy()
-        tampered["label_source"] = "human_annotated"
-        with pytest.raises(ValueError, match="Inconsistent provenance"):
-            validate_meta_features_dataset(tampered, require_labels=True, require_human_annotated=True)
-
-    def test_saved_synthetic_dataset_and_three_way_training_load(self, tmp_path):
-        resolved_csv = resolve_project_path(SYNTHETIC_DATASET_DEFAULT_PATH)
-        if not os.path.exists(resolved_csv):
-            # On fresh clones where /Data/processed/ is gitignored, generate into tmp_path
-            resolved_csv = str(tmp_path / "meta_dataset_synthetic.csv")
-            save_synthetic_meta_dataset(output_path=resolved_csv)
-
-        disk_df = pd.read_csv(resolved_csv)
-        assert len(disk_df) == 5000
-        assert disk_df["moderation_label"].value_counts().to_dict() == TARGET_LABEL_COUNTS
-        assert (disk_df["is_synthetic"] == True).all()
-        assert (disk_df["data_origin"] == "synthetic").all()
-
-        model_out = str(tmp_path / "synthetic_meta_logreg_test.joblib")
-        report = train_from_csv(
-            resolved_csv,
-            output_model_path=model_out,
-            test_size=0.15,
-            val_size=0.15,
-            random_state=42,
-            allow_synthetic=True,
-        )
-        assert report["n_total"] == 5000
-        assert report["n_train"] == 3500
-        assert report["n_val"] == 750
-        assert report["n_test"] == 750
-        assert report["is_synthetic"] is True
-        assert report["evaluation_scope"] == "SYNTHETIC"
-        assert report["metrics"]["accuracy"] >= 0.90
-        assert report["metrics"]["roc_auc_ovr_macro"] is not None
-        assert report["val_metrics"]["roc_auc_ovr_macro"] is not None
-        assert os.path.exists(model_out)
-
-        loaded = MetaLogisticRegression.load(model_out)
-        preds = loaded.predict(disk_df[list(META_FEATURE_COLUMNS)].head(10))
-        assert len(preds) == 10
-        assert set(preds).issubset(set(META_CLASSES))
-
-        # Verify persisted synthetic artifact loads cleanly from any working directory
-        persisted_path = resolve_project_path("models/saved/meta_logreg_synthetic.joblib")
-        assert os.path.exists(persisted_path)
-        persisted = MetaLogisticRegression.load("models/saved/meta_logreg_synthetic.joblib")
-        assert persisted.is_fitted_ is True
+class TestRealArtifactCompatibility:
 
     def test_cross_version_sklearn_predict_proba_fallback(self, monkeypatch):
         """
@@ -541,9 +443,21 @@ class TestSyntheticMetaDatasetAndTraining:
         1.6/1.7 raising AttributeError for missing 'multi_class') and verify the
         fitted-parameter softmax fallback produces identical probabilities.
         """
-        persisted = MetaLogisticRegression.load("models/saved/meta_logreg_synthetic.joblib")
-        df = _make_meta_feature_fixture(n_per_class=4)
-        X = df[list(META_FEATURE_COLUMNS)]
+        persisted = MetaLogisticRegression.load(DEFAULT_REAL_EVIDENCE_META_MODEL_PATH)
+        X = pd.DataFrame([
+            extract_evidence_features(
+                {"prediction": "real", "confidence": 0.96, "scores": {"fake": 0.04, "real": 0.96}},
+                None,
+            ),
+            extract_evidence_features(
+                {"prediction": "fake", "confidence": 0.94, "scores": {"fake": 0.94, "real": 0.06}},
+                None,
+            ),
+            extract_evidence_features(
+                None,
+                {"prediction": "bot", "confidence": 0.95, "scores": {"bot": 0.95, "human": 0.05}},
+            ),
+        ], columns=list(EVIDENCE_FEATURE_COLUMNS))
         expected_proba = persisted.predict_proba(X)
 
         def _broken_predict_proba(_X):
@@ -552,3 +466,249 @@ class TestSyntheticMetaDatasetAndTraining:
         monkeypatch.setattr(persisted.pipeline, "predict_proba", _broken_predict_proba)
         fallback_proba = persisted.predict_proba(X)
         assert np.allclose(expected_proba, fallback_proba, atol=1e-12)
+
+
+# ===========================================================================
+# 7. Separate-Evidence Real-Prediction Architecture Tests
+# ===========================================================================
+
+class TestRealEvidenceSeparateArchitecture:
+
+    def test_missing_evidence_never_equals_zero_probability(self):
+        # Agent 2 genuine 0.0 bot probability (confident human) vs unavailable Agent 2
+        fn_real = {"agent": "fake_news", "prediction": "real", "confidence": 0.96, "scores": {"fake": 0.04, "real": 0.96}}
+        bot_zero = {"agent": "bot_detection", "prediction": "human", "confidence": 1.0, "scores": {"human": 1.0, "bot": 0.0}}
+
+        ev_zero = extract_evidence_features(fn_real, bot_zero)
+        ev_missing = extract_evidence_features(fn_real, None)
+
+        assert ev_zero["bot_probability"] == 0.0 and ev_zero["account_evidence_available"] == 1
+        assert ev_missing["bot_probability"] is None and ev_missing["bot_confidence"] is None
+        assert ev_missing["account_evidence_available"] == 0
+
+        X_zero = validate_and_prepare_evidence_array(pd.DataFrame([ev_zero], columns=list(EVIDENCE_FEATURE_COLUMNS)))
+        X_miss = validate_and_prepare_evidence_array(pd.DataFrame([ev_missing], columns=list(EVIDENCE_FEATURE_COLUMNS)))
+        basis = EvidenceBasisTransformer().fit(X_zero)
+        b_zero = basis.transform(X_zero)[0]
+        b_miss = basis.transform(X_miss)[0]
+        assert not np.allclose(b_zero, b_miss)
+
+        # Reject leaking numeric 0.0 when availability mask == 0
+        tampered = dict(ev_missing, bot_probability=0.0, bot_confidence=1.0)
+        with pytest.raises(ValueError, match="account_evidence_available=0"):
+            validate_and_prepare_evidence_array(pd.DataFrame([tampered], columns=list(EVIDENCE_FEATURE_COLUMNS)))
+
+    def test_rejects_synthetic_records_and_fabricated_combined_pairs(self):
+        base_rows = pd.DataFrame([
+            {
+                "case_id": "R1",
+                "evidence_mode": "NEWS_ONLY",
+                "fake_probability": 0.05,
+                "fake_news_confidence": 0.95,
+                "bot_probability": np.nan,
+                "bot_confidence": np.nan,
+                "news_evidence_available": 1,
+                "account_evidence_available": 0,
+                "base_ground_truth": "real",
+                "base_binary_threat": 0,
+                "source_dataset": "Data/raw/fake_news/True.csv",
+                "upstream_split_provenance": "unknown",
+                "relationship_provenance": "single_modality_news",
+                "feature_origin": "real_agent1_model_output",
+                "moderation_label": "APPROVE",
+                "label_source": "policy_derived",
+                "is_synthetic": False,
+                "data_origin": "real_model_output",
+            },
+            {
+                "case_id": "R2",
+                "evidence_mode": "ACCOUNT_ONLY",
+                "fake_probability": np.nan,
+                "fake_news_confidence": np.nan,
+                "bot_probability": 0.92,
+                "bot_confidence": 0.92,
+                "news_evidence_available": 0,
+                "account_evidence_available": 1,
+                "base_ground_truth": "bot",
+                "base_binary_threat": 1,
+                "source_dataset": "twitter_human_bots_dataset-1.csv",
+                "upstream_split_provenance": "verified_heldout_test",
+                "relationship_provenance": "single_modality_account",
+                "feature_origin": "real_agent2_heldout_output",
+                "moderation_label": "REVIEW",
+                "label_source": "policy_derived",
+                "is_synthetic": False,
+                "data_origin": "real_model_output",
+            },
+        ])
+        # Valid real-prediction rows pass
+        validate_real_evidence_meta_dataset(base_rows, require_labels=True, require_human_annotated=False)
+
+        # Reject synthetic rows
+        bad_synth = base_rows.copy()
+        bad_synth.loc[0, "is_synthetic"] = True
+        with pytest.raises(ValueError, match="Synthetic predictions rejected"):
+            validate_real_evidence_meta_dataset(bad_synth, require_labels=True, require_human_annotated=False)
+
+        bad_sim_feat = base_rows.copy()
+        bad_sim_feat.loc[0, "feature_origin"] = "simulated_agent1_output"
+        with pytest.raises(ValueError, match="Simulated/synthetic feature_origin rejected"):
+            validate_real_evidence_meta_dataset(bad_sim_feat, require_labels=True, require_human_annotated=False)
+
+        # Reject fabricated COMBINED pairs lacking genuine_linked_observation or mixing datasets
+        fabricated_pair = pd.concat([
+            base_rows,
+            pd.DataFrame([{
+                "case_id": "FAB-1",
+                "evidence_mode": "COMBINED",
+                "fake_probability": 0.94,
+                "fake_news_confidence": 0.94,
+                "bot_probability": 0.91,
+                "bot_confidence": 0.91,
+                "news_evidence_available": 1,
+                "account_evidence_available": 1,
+                "base_ground_truth": "fake+bot",
+                "base_binary_threat": 1,
+                "source_dataset": "Fake.csv+twitter_human_bots_dataset-1.csv",
+                "upstream_split_provenance": "unknown",
+                "relationship_provenance": "randomly_paired",
+                "feature_origin": "real_agent1_and_agent2_paired",
+                "moderation_label": "RESTRICT",
+                "label_source": "policy_derived",
+                "is_synthetic": False,
+                "data_origin": "real_model_output",
+            }]),
+        ], ignore_index=True)
+        with pytest.raises(ValueError, match="Fabricated COMBINED rows rejected"):
+            validate_real_evidence_meta_dataset(fabricated_pair, require_labels=True, require_human_annotated=False)
+
+    def test_real_evidence_dataset_and_trained_artifact_invariants(self):
+        csv_path = resolve_project_path(REAL_EVIDENCE_DATASET_DEFAULT_PATH)
+        model_path = resolve_project_path(DEFAULT_REAL_EVIDENCE_META_MODEL_PATH)
+        assert os.path.exists(csv_path), "Expected real evidence dataset CSV."
+        assert os.path.exists(model_path), "Expected real evidence model joblib."
+
+        df = pd.read_csv(csv_path)
+        assert len(df) == 14428
+        assert df["evidence_mode"].value_counts().to_dict() == {"NEWS_ONLY": 8812, "ACCOUNT_ONLY": 5616}
+        assert set(df["label_source"].unique()) == {"policy_derived"}
+        assert (df["is_synthetic"] == False).all()
+        assert (df.loc[df["evidence_mode"] == "NEWS_ONLY", "upstream_split_provenance"] == "unknown").all()
+        assert (df.loc[df["evidence_mode"] == "ACCOUNT_ONLY", "upstream_split_provenance"] == "verified_heldout_test").all()
+
+        loaded = MetaLogisticRegression.load(model_path)
+        assert loaded.is_fitted_ is True
+        assert loaded.is_evidence_aware is True
+        assert loaded.feature_names == EVIDENCE_FEATURE_COLUMNS
+        assert loaded.trained_on_combined_empirical is False
+        assert loaded.learned_classes_ == ("APPROVE", "REVIEW")
+        assert "RESTRICT" not in loaded.learned_classes_
+        assert loaded.provenance_metadata["component_c_learned_classes"] == ["APPROVE", "REVIEW"]
+        assert isinstance(loaded.news_calibrator, ModalityCalibrationLogReg) and loaded.news_calibrator.is_fitted_
+        assert isinstance(loaded.account_calibrator, ModalityCalibrationLogReg) and loaded.account_calibrator.is_fitted_
+
+        # Single-signal evidence NEVER produces RESTRICT across full [0, 1] sweep,
+        # and Component C predict_from_outputs never presents RESTRICT as a learned class.
+        news_out_sample = {"prediction": "fake", "confidence": 0.99, "scores": {"fake": 0.99, "real": 0.01}}
+        single_res = loaded.predict_from_outputs(news_out_sample, None)
+        assert single_res["learned_classes"] == ["APPROVE", "REVIEW"]
+        assert set(single_res["probabilities"].keys()) == {"APPROVE", "REVIEW"}
+        assert "RESTRICT" not in single_res["probabilities"]
+
+        acc_out_sample = {"prediction": "bot", "confidence": 0.99, "scores": {"bot": 0.99, "human": 0.01}}
+        acc_res = loaded.predict_from_outputs(None, acc_out_sample)
+        assert acc_res["learned_classes"] == ["APPROVE", "REVIEW"]
+        assert set(acc_res["probabilities"].keys()) == {"APPROVE", "REVIEW"}
+        assert "RESTRICT" not in acc_res["probabilities"]
+
+        news_grid = pd.DataFrame([
+            extract_evidence_features(
+                {"prediction": "fake" if p >= 0.5 else "real", "confidence": max(p, 1.0 - p), "scores": {"fake": p, "real": 1.0 - p}},
+                None,
+            )
+            for p in np.linspace(0.0, 1.0, 41)
+        ])
+        news_preds = loaded.predict(news_grid)
+        assert "RESTRICT" not in set(news_preds)
+
+        acc_grid = pd.DataFrame([
+            extract_evidence_features(
+                None,
+                {"prediction": "bot" if p >= 0.5 else "human", "confidence": max(p, 1.0 - p), "scores": {"bot": p, "human": 1.0 - p}},
+            )
+            for p in np.linspace(0.0, 1.0, 41)
+        ])
+        acc_preds = loaded.predict(acc_grid)
+        assert set(acc_preds) == {"REVIEW"}
+
+        # Verify normalized text_group_id and source_record_id zero-overlap across splits
+        df["meta_split"] = assign_meta_splits(df, random_state=42)
+        news_df = df[df["evidence_mode"] == "NEWS_ONLY"]
+        assert news_df["text_group_id"].nunique() == len(news_df) == 8812
+        tr_g = set(news_df.loc[news_df["meta_split"] == "meta_train", "text_group_id"])
+        va_g = set(news_df.loc[news_df["meta_split"] == "meta_val", "text_group_id"])
+        te_g = set(news_df.loc[news_df["meta_split"] == "meta_test", "text_group_id"])
+        assert len(tr_g & va_g) == 0
+        assert len(tr_g & te_g) == 0
+        assert len(va_g & te_g) == 0
+
+        acc_df = df[df["evidence_mode"] == "ACCOUNT_ONLY"]
+        assert acc_df["source_record_id"].nunique() == len(acc_df) == 5616
+        tr_a = set(acc_df.loc[acc_df["meta_split"] == "meta_train", "source_record_id"])
+        va_a = set(acc_df.loc[acc_df["meta_split"] == "meta_val", "source_record_id"])
+        te_a = set(acc_df.loc[acc_df["meta_split"] == "meta_test", "source_record_id"])
+        assert len(tr_a & va_a) == 0
+        assert len(tr_a & te_a) == 0
+        assert len(va_a & te_a) == 0
+
+    def test_account_only_policy_and_disjoint_calibrator_splits(self):
+        # Account-only HUMAN, BOT, and uncertain all map strictly to REVIEW
+        assert derive_policy_moderation_label(
+            news_evidence_available=0, account_evidence_available=1,
+            bot_probability=0.01, bot_confidence=0.99,
+        ) == "REVIEW"
+        assert derive_policy_moderation_label(
+            news_evidence_available=0, account_evidence_available=1,
+            bot_probability=0.99, bot_confidence=0.99,
+        ) == "REVIEW"
+
+        # NEWS_ONLY policy label depends strictly on inference-time evidence (not GT)
+        assert derive_policy_moderation_label(
+            news_evidence_available=1, account_evidence_available=0,
+            fake_probability=0.04, fake_news_confidence=0.96,
+        ) == "APPROVE"
+        assert derive_policy_moderation_label(
+            news_evidence_available=1, account_evidence_available=0,
+            fake_probability=0.25, fake_news_confidence=0.75,
+        ) == "REVIEW"
+        assert derive_policy_moderation_label(
+            news_evidence_available=1, account_evidence_available=0,
+            fake_probability=0.96, fake_news_confidence=0.96,
+        ) == "REVIEW"
+
+        # Verify normalized text dedup & group splitting keeps identical texts together
+        assert normalize_article_text("  Hello   WORLD\n\tTest ") == "hello world test"
+        cleaned_news, news_stats = load_cleaned_agent1_news_dataframe()
+        assert news_stats["cleaned_total_rows"] == 38637
+        assert cleaned_news["text_group_id"].nunique() == 38637
+
+        # Verify assign_meta_splits keeps duplicate text_group_id rows in the same split
+        csv_path = resolve_project_path(REAL_EVIDENCE_DATASET_DEFAULT_PATH)
+        small = pd.concat([
+            pd.read_csv(csv_path).query("evidence_mode == 'NEWS_ONLY'").head(60),
+            pd.read_csv(csv_path).query("evidence_mode == 'ACCOUNT_ONLY'").head(60),
+        ], ignore_index=True)
+        dup_row = small.iloc[[0]].copy()
+        dup_row["case_id"] = "DUP-TEST-1"
+        small_with_dup = pd.concat([small, dup_row], ignore_index=True)
+        dup_splits = assign_meta_splits(small_with_dup, random_state=42)
+        same_grp = small_with_dup["text_group_id"] == small.loc[0, "text_group_id"]
+        assert dup_splits[same_grp].nunique() == 1
+
+        splits = assign_meta_splits(small, random_state=42)
+        assert set(splits.unique()) == {"meta_train", "meta_val", "meta_test"}
+        rep = train_real_evidence_agent3(small, save_artifact=False, random_state=42)
+        assert rep["combined_training_records"] == 0
+        assert rep["combined_mode_basis"] == "explicit_policy_on_calibrated_outputs"
+        assert rep["component_c_learned_classes"] == ["APPROVE", "REVIEW"]
+

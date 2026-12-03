@@ -1,20 +1,22 @@
 """
 src/moderation/decision_engine.py
 ---------------------------------
-Agent 3 — Supervisor & Decision Engine.
+Agent 3 — Rule-Based Supervisor & Decision Engine (Baseline).
 
-Combines independent outputs from Agent 1 (FakeNewsDetector) and
-Agent 2 (BotDetector) without conflating automated accounts with
-misinformation:
-  - A human account can publish fake news.
-  - A bot account can publish real news.
-
-Moderation decisions:
-  - APPROVE  : Both agents predict benign ("real" + "human") at high confidence.
-  - REVIEW   : Single-signal threat ("fake"+"human" or "real"+"bot"), or any
-               uncertain (medium/low confidence) prediction.
-  - RESTRICT : Temporary restriction / reduced distribution pending review when
-               both "fake" and "bot" are predicted at high confidence.
+Supports both Combined Evidence and Separate Evidence modes:
+  - Combined (News + Account):
+      * REAL + HUMAN (high conf) -> APPROVE
+      * REAL + BOT               -> REVIEW
+      * FAKE + HUMAN             -> REVIEW
+      * FAKE + BOT (high conf)   -> RESTRICT (temporary, pending human review)
+      * Any uncertain signal     -> REVIEW
+  - News-Only (Agent 1 available, Agent 2 unavailable):
+      * REAL (high conf)         -> APPROVE
+      * FAKE or uncertain        -> REVIEW (never RESTRICT on single signal)
+  - Account-Only (Agent 2 available, Agent 1 unavailable):
+      * HUMAN / BOT / uncertain  -> REVIEW (account identity alone cannot prove
+        unseen content is safe, and bot alone never auto-restricts; exposes
+        `account_assessment` separately).
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ import copy
 import math
 from typing import Any
 
+from src.models.logistic_regression import extract_evidence_features
 from src.moderation.policy import SupervisorPolicy
 
 
@@ -30,6 +33,17 @@ VALID_FAKE_NEWS_LABELS = ("fake", "real")
 VALID_BOT_LABELS = ("bot", "human")
 VALID_DECISIONS = ("APPROVE", "REVIEW", "RESTRICT")
 VALID_RISK_LEVELS = ("LOW", "MEDIUM", "HIGH")
+
+
+def classify_account_assessment(bot_pred: str | None, bot_tier: str | None) -> str | None:
+    """Return a descriptive standalone account assessment when Agent 2 ran."""
+    if bot_pred is None or bot_tier is None:
+        return None
+    if bot_tier != "HIGH":
+        return "UNCERTAIN_ACCOUNT"
+    if bot_pred == "human":
+        return "LIKELY_HUMAN"
+    return "SUSPICIOUS_BOT"
 
 
 class SupervisorAgent:
@@ -48,10 +62,6 @@ class SupervisorAgent:
         self.policy = policy or SupervisorPolicy()
         self._fake_news_detector = fake_news_detector
         self._bot_detector = bot_detector
-
-    # ------------------------------------------------------------------
-    # Validation & signal extraction
-    # ------------------------------------------------------------------
 
     @staticmethod
     def _validate_agent_output(
@@ -94,7 +104,6 @@ class SupervisorAgent:
                 "Expected a finite float in [0.0, 1.0]."
             )
 
-        # Extract the independent threat probability proxy (P(fake) or P(bot)).
         scores = output.get("scores")
         if (
             isinstance(scores, dict)
@@ -122,17 +131,27 @@ class SupervisorAgent:
         return "LOW"
 
     def _compute_risk_score(self, fake_signal: float, bot_signal: float) -> float:
-        """
-        Compute bounded heuristic risk score in [0.0, 100.0].
-
-        Formula:
-            risk_score = 100.0 * (w_fake * P_signal(fake) + w_bot * P_signal(bot))
-        where w_fake + w_bot = 1.0 (default 0.60 and 0.40).
-        This is a transparent moderation heuristic, not a calibrated probability.
-        """
+        """Compute bounded heuristic risk score in [0.0, 100.0] when both signals exist."""
         w_fake, w_bot = self.policy.normalized_weights
         score = 100.0 * (w_fake * fake_signal + w_bot * bot_signal)
         return round(min(100.0, max(0.0, score)), 2)
+
+    def _compute_evidence_risk_score(
+        self,
+        fake_signal: float | None,
+        bot_signal: float | None,
+    ) -> float:
+        """
+        Compute bounded heuristic risk score across available evidence only,
+        renormalizing active weights so missing evidence is never treated as 0.0.
+        """
+        if fake_signal is not None and bot_signal is not None:
+            return self._compute_risk_score(fake_signal, bot_signal)
+        if fake_signal is not None:
+            return round(min(100.0, max(0.0, 100.0 * fake_signal)), 2)
+        if bot_signal is not None:
+            return round(min(100.0, max(0.0, 100.0 * bot_signal)), 2)
+        return 0.0
 
     def _classify_risk_level(self, risk_score: float) -> str:
         """Map risk_score (0-100) to LOW, MEDIUM, or HIGH."""
@@ -142,106 +161,188 @@ class SupervisorAgent:
             return "MEDIUM"
         return "LOW"
 
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
-
-    def evaluate(self, fake_news_output: dict, bot_output: dict) -> dict:
+    def evaluate(
+        self,
+        fake_news_output: dict | None,
+        bot_output: dict | None,
+        *,
+        allow_partial_evidence: bool = False,
+    ) -> dict:
         """
-        Analyze independent outputs from Agent 1 and Agent 2 and return a
-        structured moderation decision.
+        Analyze outputs from Agent 1 and/or Agent 2 and return a structured
+        moderation decision.
 
-        Parameters
-        ----------
-        fake_news_output : dict
-            Output dictionary returned by FakeNewsDetector.predict().
-        bot_output : dict
-            Output dictionary returned by BotDetector.predict().
-
-        Returns
-        -------
-        dict
-            Canonical Supervisor output dictionary.
+        When `allow_partial_evidence=False` (legacy default), both dicts are
+        required. Use `evaluate_evidence(...)` or `allow_partial_evidence=True`
+        for News-Only or Account-Only scenarios.
         """
-        fake_pred, fake_conf, fake_signal = self._validate_agent_output(
-            fake_news_output,
-            agent_name="fake_news",
-            valid_labels=VALID_FAKE_NEWS_LABELS,
-            threat_key="fake",
-        )
-        bot_pred, bot_conf, bot_signal = self._validate_agent_output(
-            bot_output,
-            agent_name="bot_detection",
-            valid_labels=VALID_BOT_LABELS,
-            threat_key="bot",
-        )
+        if not allow_partial_evidence:
+            if fake_news_output is None:
+                raise ValueError("Missing fake_news agent output.")
+            if bot_output is None:
+                raise ValueError("Missing bot_detection agent output.")
 
-        fake_tier = self._confidence_tier(fake_conf)
-        bot_tier = self._confidence_tier(bot_conf)
+        fake_pred = fake_tier = None
+        fake_conf = fake_signal = None
+        if fake_news_output is not None:
+            fake_pred, fake_conf, fake_signal = self._validate_agent_output(
+                fake_news_output,
+                agent_name="fake_news",
+                valid_labels=VALID_FAKE_NEWS_LABELS,
+                threat_key="fake",
+            )
+            fake_tier = self._confidence_tier(fake_conf)
 
-        risk_score = self._compute_risk_score(fake_signal, bot_signal)
+        bot_pred = bot_tier = None
+        bot_conf = bot_signal = None
+        if bot_output is not None:
+            bot_pred, bot_conf, bot_signal = self._validate_agent_output(
+                bot_output,
+                agent_name="bot_detection",
+                valid_labels=VALID_BOT_LABELS,
+                threat_key="bot",
+            )
+            bot_tier = self._confidence_tier(bot_conf)
+
+        evidence = extract_evidence_features(fake_news_output, bot_output)
+        news_avail = evidence["news_evidence_available"] == 1
+        acc_avail = evidence["account_evidence_available"] == 1
+        account_assessment = classify_account_assessment(bot_pred, bot_tier)
+
+        risk_score = self._compute_evidence_risk_score(fake_signal, bot_signal)
         risk_level = self._classify_risk_level(risk_score)
+        reasons: list[str] = []
 
-        reasons: list[str] = [
-            f"Fake News Agent classified content as '{fake_pred}' "
-            f"(confidence={fake_conf:.4f}, tier={fake_tier}).",
-            f"Bot Detection Agent classified account as '{bot_pred}' "
-            f"(confidence={bot_conf:.4f}, tier={bot_tier}).",
-        ]
-
-        uncertain_agents = []
-        if fake_tier != "HIGH":
-            uncertain_agents.append(f"fake_news ({fake_tier.lower()} confidence {fake_conf:.4f})")
-        if bot_tier != "HIGH":
-            uncertain_agents.append(f"bot_detection ({bot_tier.lower()} confidence {bot_conf:.4f})")
-
-        # Decision policy evaluates both labels AND confidence tiers.
-        if uncertain_agents and self.policy.review_on_uncertainty:
+        # Case A: Insufficient evidence (neither agent available)
+        if not news_avail and not acc_avail:
+            evidence_mode = "NONE"
             decision = "REVIEW"
+            reasons.extend([
+                "Fake News Agent evidence is unavailable (news_evidence_available=0).",
+                "Bot Detection Agent evidence is unavailable (account_evidence_available=0).",
+                "Insufficient evidence to approve or restrict; routing case to human review.",
+            ])
+
+        # Case B: News Evidence Only (Agent 1 available, Agent 2 unavailable)
+        elif news_avail and not acc_avail:
+            evidence_mode = "NEWS_ONLY"
             reasons.append(
-                "Uncertain prediction(s) detected for "
-                + " and ".join(uncertain_agents)
-                + "; routing to human review instead of automated approval or restriction."
+                f"Fake News Agent classified content as '{fake_pred}' "
+                f"(confidence={fake_conf:.4f}, tier={fake_tier})."
             )
-            if fake_pred == "fake" or bot_pred == "bot":
+            reasons.append(
+                "Bot Detection Agent evidence is unavailable (account_evidence_available=0); "
+                "evaluating news content independently without assuming account safety or bot status."
+            )
+            if self.policy.review_on_uncertainty and fake_tier != "HIGH":
+                decision = "REVIEW"
                 reasons.append(
-                    "At least one threat signal is present alongside uncertainty; "
-                    "manual verification is required."
+                    f"Uncertain news prediction ({fake_tier.lower()} confidence {fake_conf:.4f}); "
+                    "routing to human review."
                 )
-        elif fake_pred == "real" and bot_pred == "human":
-            decision = "APPROVE"
-            reasons.append(
-                "Content is classified as real news and account as human, both with high confidence."
-            )
-        elif fake_pred == "fake" and bot_pred == "human":
-            decision = "REVIEW"
-            reasons.append(
-                "Potential misinformation published by an account classified as human; "
-                "requires human review."
-            )
-        elif fake_pred == "real" and bot_pred == "bot":
-            decision = "REVIEW"
-            reasons.append(
-                "Account is classified as a bot, but content is classified as real news; "
-                "bot classification alone never triggers automatic restriction."
-            )
-        elif fake_pred == "fake" and bot_pred == "bot":
-            if (not self.policy.restrict_requires_both_high) or (
-                fake_tier == "HIGH" and bot_tier == "HIGH"
-            ):
-                decision = "RESTRICT"
+            elif fake_pred == "real":
+                decision = "APPROVE"
                 reasons.append(
-                    "Both fake news and bot activity detected with high confidence; "
-                    "applying temporary restriction / reduced distribution pending review."
+                    "News content is classified as real with high confidence; "
+                    "approving based on standalone content evaluation."
                 )
             else:
                 decision = "REVIEW"
                 reasons.append(
-                    "Both threat signals present without dual high confidence; routing to review."
+                    "Potential fake news detected from news-only evidence; "
+                    "routing to human review (single-signal evidence never auto-restricts)."
                 )
-        else:
+
+        # Case C: Account Evidence Only (Agent 2 available, Agent 1 unavailable)
+        elif acc_avail and not news_avail:
+            evidence_mode = "ACCOUNT_ONLY"
+            reasons.append(
+                "Fake News Agent evidence is unavailable (news_evidence_available=0); "
+                "content safety has not been evaluated."
+            )
+            reasons.append(
+                f"Bot Detection Agent classified account as '{bot_pred}' "
+                f"(confidence={bot_conf:.4f}, tier={bot_tier}, assessment={account_assessment})."
+            )
             decision = "REVIEW"
-            reasons.append("Fallback routing to human review.")
+            if bot_tier != "HIGH":
+                reasons.append(
+                    f"Account prediction has {bot_tier.lower()} confidence ({bot_conf:.4f}) "
+                    "and post content is unavailable; routing to human review."
+                )
+            elif bot_pred == "human":
+                reasons.append(
+                    "Account appears human-operated, but account evidence alone cannot verify "
+                    "unseen content safety; routing to human review rather than auto-approving."
+                )
+            else:
+                reasons.append(
+                    "Account exhibits automated bot behavior; single-signal account evidence "
+                    "never triggers automatic restriction, routing to human review."
+                )
+
+        # Case D: Combined Evidence (both Agent 1 and Agent 2 available)
+        else:
+            evidence_mode = "COMBINED"
+            reasons.extend([
+                f"Fake News Agent classified content as '{fake_pred}' "
+                f"(confidence={fake_conf:.4f}, tier={fake_tier}).",
+                f"Bot Detection Agent classified account as '{bot_pred}' "
+                f"(confidence={bot_conf:.4f}, tier={bot_tier}).",
+            ])
+
+            uncertain_agents = []
+            if fake_tier != "HIGH":
+                uncertain_agents.append(f"fake_news ({fake_tier.lower()} confidence {fake_conf:.4f})")
+            if bot_tier != "HIGH":
+                uncertain_agents.append(f"bot_detection ({bot_tier.lower()} confidence {bot_conf:.4f})")
+
+            if uncertain_agents and self.policy.review_on_uncertainty:
+                decision = "REVIEW"
+                reasons.append(
+                    "Uncertain prediction(s) detected for "
+                    + " and ".join(uncertain_agents)
+                    + "; routing to human review instead of automated approval or restriction."
+                )
+                if fake_pred == "fake" or bot_pred == "bot":
+                    reasons.append(
+                        "At least one threat signal is present alongside uncertainty; "
+                        "manual verification is required."
+                    )
+            elif fake_pred == "real" and bot_pred == "human":
+                decision = "APPROVE"
+                reasons.append(
+                    "Content is classified as real news and account as human, both with high confidence."
+                )
+            elif fake_pred == "fake" and bot_pred == "human":
+                decision = "REVIEW"
+                reasons.append(
+                    "Potential misinformation published by an account classified as human; "
+                    "requires human review."
+                )
+            elif fake_pred == "real" and bot_pred == "bot":
+                decision = "REVIEW"
+                reasons.append(
+                    "Account is classified as a bot, but content is classified as real news; "
+                    "bot classification alone never triggers automatic restriction."
+                )
+            elif fake_pred == "fake" and bot_pred == "bot":
+                if (not self.policy.restrict_requires_both_high) or (
+                    fake_tier == "HIGH" and bot_tier == "HIGH"
+                ):
+                    decision = "RESTRICT"
+                    reasons.append(
+                        "Both fake news and bot activity detected with high confidence; "
+                        "applying temporary restriction / reduced distribution pending review."
+                    )
+                else:
+                    decision = "REVIEW"
+                    reasons.append(
+                        "Both threat signals present without dual high confidence; routing to review."
+                    )
+            else:
+                decision = "REVIEW"
+                reasons.append("Fallback routing to human review.")
 
         if decision == "APPROVE":
             human_review_required = False
@@ -253,37 +354,71 @@ class SupervisorAgent:
         return {
             "agent": "supervisor",
             "decision": decision,
+            "evidence_mode": evidence_mode,
+            "account_assessment": account_assessment,
+            "evidence": evidence,
             "risk_level": risk_level,
             "risk_score": risk_score,
             "reasons": reasons,
             "human_review_required": human_review_required,
             "input_predictions": {
-                "fake_news": copy.deepcopy(fake_news_output),
-                "bot_detection": copy.deepcopy(bot_output),
+                "fake_news": copy.deepcopy(fake_news_output) if fake_news_output is not None else None,
+                "bot_detection": copy.deepcopy(bot_output) if bot_output is not None else None,
             },
         }
 
-    def analyze(self, text: str, account_data: dict) -> dict:
-        """
-        End-to-end convenience method: run Agent 1 on text and Agent 2 on
-        account_data, then evaluate both outputs via the Supervisor.
-        """
-        if self._fake_news_detector is None:
-            from src.detection.fake_news_detector import FakeNewsDetector
-            self._fake_news_detector = FakeNewsDetector()
-        if self._bot_detector is None:
-            from src.detection.bot_detector import BotDetector
-            self._bot_detector = BotDetector()
+    def evaluate_evidence(
+        self,
+        fake_news_output: dict | None = None,
+        bot_output: dict | None = None,
+    ) -> dict:
+        """Evaluate News-Only, Account-Only, or Combined evidence under the Rule-Based policy."""
+        return self.evaluate(
+            fake_news_output,
+            bot_output,
+            allow_partial_evidence=True,
+        )
 
-        fake_news_output = self._fake_news_detector.predict(text)
-        bot_output = self._bot_detector.predict(account_data)
-        return self.evaluate(fake_news_output, bot_output)
+    def analyze(
+        self,
+        text: str | None = None,
+        account_data: dict | None = None,
+    ) -> dict:
+        """
+        End-to-end convenience method: run Agent 1 on text (when provided) and/or
+        Agent 2 on account_data (when provided), then evaluate via SupervisorAgent.
+        """
+        fn_output = None
+        if text is not None:
+            if self._fake_news_detector is None:
+                from src.detection.fake_news_detector import FakeNewsDetector
+                self._fake_news_detector = FakeNewsDetector()
+            fn_output = self._fake_news_detector.predict(text)
+
+        bot_output = None
+        if account_data is not None:
+            if self._bot_detector is None:
+                from src.detection.bot_detector import BotDetector
+                self._bot_detector = BotDetector()
+            bot_output = self._bot_detector.predict(account_data)
+
+        allow_partial = (text is None) or (account_data is None)
+        return self.evaluate(
+            fn_output,
+            bot_output,
+            allow_partial_evidence=allow_partial,
+        )
 
 
 def evaluate_threat(
-    fake_news_output: dict,
-    bot_output: dict,
+    fake_news_output: dict | None = None,
+    bot_output: dict | None = None,
     policy: SupervisorPolicy | None = None,
+    allow_partial_evidence: bool = False,
 ) -> dict:
     """Functional helper to run SupervisorAgent.evaluate() in one call."""
-    return SupervisorAgent(policy=policy).evaluate(fake_news_output, bot_output)
+    return SupervisorAgent(policy=policy).evaluate(
+        fake_news_output,
+        bot_output,
+        allow_partial_evidence=allow_partial_evidence,
+    )

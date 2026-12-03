@@ -229,3 +229,137 @@ class TestStreamlitDashboard:
             for e in at.error
         )
         assert any("simulated_internal_failure" in rec.getMessage() or (rec.exc_info and "simulated_internal_failure" in str(rec.exc_info[1])) for rec in caplog.records)
+
+    def test_news_only_and_account_only_modes_in_streamlit(self):
+        """
+        Verify Separate-Evidence radio modes in Streamlit UI:
+          - News Only (Post Text): REAL -> APPROVE, FAKE -> REVIEW (Agent 2 skipped)
+          - Account Only (Account Metadata): HUMAN -> REVIEW, BOT -> REVIEW (Agent 1 skipped)
+        """
+        at = _new_app()
+        _navigate(at, "Analyze a Post")
+
+        # 1) News Only with Human + Real News preset text -> APPROVE
+        preset_hr = next(b for b in at.button if b.label == "Human + Real News")
+        preset_hr.click().run()
+        ev_radio = next(r for r in at.radio if r.key == "form_evidence_mode")
+        ev_radio.set_value("News Only (Post Text)").run()
+        # Account inputs must be disabled in News Only mode; post text stays enabled
+        post_area = next(ta for ta in at.text_area if ta.key == "form_post_text")
+        acc_screen = next(ti for ti in at.text_input if ti.key == "form_screen_name")
+        acc_followers = next(ni for ni in at.number_input if ni.key == "form_followers_count")
+        acc_verified = next(cb for cb in at.checkbox if cb.key == "form_verified")
+        assert post_area.disabled is False
+        assert acc_screen.disabled is True
+        assert acc_followers.disabled is True
+        assert acc_verified.disabled is True
+
+        submit_btn = next(b for b in at.button if b.label == "Analyze Post")
+        submit_btn.click().run()
+
+        assert not at.exception
+        res_news = at.session_state["latest_result"]
+        assert res_news["evidence_mode"] == "NEWS_ONLY"
+        assert res_news["fake_news"]["prediction"] == "real"
+        assert res_news["bot_detection"] is None
+        assert res_news["moderation"]["decision"] == "APPROVE"
+        assert res_news["moderation"]["learned_classes"] == ["APPROVE", "REVIEW"]
+        assert "RESTRICT" not in res_news["moderation"]["probabilities"]
+        assert res_news["review_queue"]["queued"] is False
+
+        # 2) Account Only with Human preset -> REVIEW (never auto-APPROVE)
+        ev_radio = next(r for r in at.radio if r.key == "form_evidence_mode")
+        ev_radio.set_value("Account Only (Account Metadata)").run()
+        post_area = next(ta for ta in at.text_area if ta.key == "form_post_text")
+        acc_screen = next(ti for ti in at.text_input if ti.key == "form_screen_name")
+        assert post_area.disabled is True
+        assert acc_screen.disabled is False
+
+        submit_btn = next(b for b in at.button if b.label == "Analyze Post")
+        submit_btn.click().run()
+
+        assert not at.exception
+        res_acc = at.session_state["latest_result"]
+        assert res_acc["evidence_mode"] == "ACCOUNT_ONLY"
+        assert res_acc["fake_news"] is None
+        assert res_acc["bot_detection"]["prediction"] == "human"
+        assert res_acc["moderation"]["decision"] == "REVIEW"
+        assert res_acc["moderation"]["learned_classes"] == ["APPROVE", "REVIEW"]
+        assert "RESTRICT" not in res_acc["moderation"]["probabilities"]
+        assert res_acc["review_queue"]["queued"] is True
+
+        # Overview, Human Review Queue, and System Information pages render cleanly
+        _navigate(at, "Human Review Queue")
+        assert not at.exception
+        _navigate(at, "Overview Dashboard")
+        assert not at.exception
+        _navigate(at, "System Information")
+        assert not at.exception
+        sys_metrics = {m.label: m.value for m in at.metric}
+        assert sys_metrics["Component C Learned Classes"] == "APPROVE, REVIEW"
+        assert any("11 transformed/masked" in str(val) for df in at.dataframe for val in df.value.astype(str).to_numpy().ravel())
+
+    def test_dashboard_policy_terminology_and_rule_override_display(self, monkeypatch):
+        """
+        Verify dashboard displays 'Policy Score (Heuristic)' and 'Policy Allocation Weights',
+        and shows 'N/A — Rule Override' (never '100%') when a rule override forces REVIEW.
+        """
+        from src.detection.bot_detector import BotDetector
+        from src.detection.fake_news_detector import FakeNewsDetector
+
+        at = _new_app()
+        _navigate(at, "Analyze a Post")
+        preset_hr = next(b for b in at.button if b.label == "Human + Real News")
+        preset_hr.click().run()
+        submit_btn = next(b for b in at.button if b.label == "Analyze Post")
+        submit_btn.click().run()
+
+        assert not at.exception
+        metrics = {m.label: m.value for m in at.metric}
+        assert "Policy Score (Heuristic)" in metrics
+        assert "Decision Confidence" not in metrics
+        assert any("Policy Allocation Weights" in md.value for md in at.markdown)
+        assert not any("Outcome Distribution" in md.value for md in at.markdown)
+
+        # Simulate raw/calibrated polarity disagreement triggering Rule Override -> REVIEW
+        monkeypatch.setattr(
+            FakeNewsDetector,
+            "predict",
+            lambda self, text: {
+                "agent": "fake_news",
+                "prediction": "fake",
+                "confidence": 0.96,
+                "scores": {"fake": 0.96, "real": 0.04},
+                "raw_class": 0,
+            },
+        )
+        monkeypatch.setattr(
+            BotDetector,
+            "predict",
+            lambda self, account_data: {
+                "agent": "bot_detection",
+                "prediction": "bot",
+                "confidence": 0.55,
+                "scores": {"bot": 0.55, "human": 0.45},
+                "raw_class": 1,
+                "bot_score": 0.55,
+                "bot_class": 1,
+                "bot_label": "BOT",
+            },
+        )
+
+        preset_bf = next(b for b in at.button if b.label == "Bot + Fake News")
+        preset_bf.click().run()
+        submit_btn = next(b for b in at.button if b.label == "Analyze Post")
+        submit_btn.click().run()
+
+        assert not at.exception
+        latest = at.session_state["latest_result"]
+        assert latest["moderation"]["decision"] == "REVIEW"
+        assert latest["moderation"]["guardrail_applied"] is True
+
+        metrics_override = {m.label: m.value for m in at.metric}
+        assert metrics_override["Policy Score (Heuristic)"] == "N/A — Rule Override"
+        assert metrics_override["Policy Score (Heuristic)"] != "100.00%"
+        assert any("Rule Override active" in info.value for info in at.info)
+
